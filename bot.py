@@ -1,12 +1,21 @@
 import json
+import logging
 import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
-from urllib.error import URLError
+from threading import Thread
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+
+
+from gitlab import GitLab
+
+
+logger = logging.getLogger(__name__)
 
 
 def telegram(token, method, **params):
@@ -22,15 +31,8 @@ def telegram(token, method, **params):
     return payload["result"]
 
 
-def parse_mr(text, host, private):
-    parts = text.split(maxsplit=1)
-    if not parts:
-        return None
-    if re.fullmatch(r"/review(?:@[A-Za-z0-9_]+)?", parts[0]):
-        if len(parts) != 2:
-            return None
-        text = parts[1]
-    elif not private:
+def parse_mr(text, host):
+    if not text or any(char.isspace() for char in text):
         return None
 
     try:
@@ -50,6 +52,16 @@ def parse_mr(text, host, private):
     return project, iid
 
 
+def review_request(text, username):
+    parts = text.split(maxsplit=1)
+    if not parts:
+        return ""
+    mention = f"@{username}"
+    if parts[0].lower() in {"/review", f"/review{mention}", mention}:
+        return parts[1].strip() if len(parts) == 2 else ""
+    return text.strip()
+
+
 def open_queue(path):
     db = sqlite3.connect(path)
     db.execute("""
@@ -59,6 +71,13 @@ def open_queue(path):
             project TEXT NOT NULL,
             mr_iid TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending'
+        )
+    """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS gitlab_results (
+            update_id INTEGER PRIMARY KEY,
+            snapshot TEXT,
+            error TEXT
         )
     """)
     return db
@@ -74,52 +93,172 @@ def enqueue(db, update_id, chat_id, project, iid):
     return result.rowcount == 1
 
 
+def notify(token, chat_id, message, **params):
+    try:
+        sent = telegram(token, "sendMessage", chat_id=chat_id, text=message, **params)
+    except HTTPError as exc:
+        logger.warning("Telegram sendMessage failed in chat %s: HTTP %s", chat_id, exc.code)
+    except (URLError, TimeoutError, RuntimeError) as exc:
+        logger.warning("Telegram sendMessage failed in chat %s: %s", chat_id, type(exc).__name__)
+    else:
+        logger.info("Telegram reply sent to chat %s, message %s", chat_id, sent["message_id"])
+
+
+def load_next(db, gitlab, projects):
+    job = db.execute("""
+        SELECT update_id, chat_id, project, mr_iid
+        FROM review_jobs WHERE status = 'pending' ORDER BY update_id LIMIT 1
+    """).fetchone()
+    if job is None:
+        return None
+
+    update_id, chat_id, project, iid = job
+    logger.info("Loading MR !%s from GitLab for chat %s", iid, chat_id)
+    snapshot = error = None
+    try:
+        if project not in projects:
+            raise RuntimeError("Проект не разрешён.")
+        snapshot = gitlab.snapshot(project, iid)
+    except HTTPError as exc:
+        error = f"GitLab вернул HTTP {exc.code}."
+    except (URLError, TimeoutError):
+        error = "GitLab недоступен."
+    except (ValueError, KeyError, TypeError):
+        error = "GitLab вернул неожиданный ответ."
+    except RuntimeError as exc:
+        error = str(exc)
+
+    with db:
+        db.execute(
+            "INSERT INTO gitlab_results (update_id, snapshot, error) VALUES (?, ?, ?)",
+            (update_id, json.dumps(snapshot, ensure_ascii=False) if snapshot else None, error),
+        )
+        db.execute(
+            "UPDATE review_jobs SET status = ? WHERE update_id = ?",
+            ("gitlab_failed" if error else "gitlab_loaded", update_id),
+        )
+    if error:
+        logger.warning("GitLab load failed for MR !%s: %s", iid, error)
+        return chat_id, f"Не удалось загрузить MR !{iid}. {error}"
+    logger.info("GitLab loaded MR !%s, files=%s, incomplete=%s",
+                iid, len(snapshot["diffs"]), snapshot["incomplete"])
+    message = f"MR !{iid} загружен. Файлов в ответе GitLab: {len(snapshot['diffs'])}."
+    if snapshot["incomplete"]:
+        message += " GitLab вернул неполный diff."
+    return chat_id, message
+
+
+def work(db_path, gitlab, projects, telegram_token):
+    with closing(open_queue(db_path)) as db:
+        while True:
+            result = load_next(db, gitlab, projects)
+            if result is None:
+                time.sleep(1)
+            else:
+                notify(telegram_token, *result)
+
+
 def ids(name):
     return {int(value) for value in os.getenv(name, "").split(",") if value.strip()}
+
+
+def allowed(message, users, chats):
+    chat = message.get("chat", {})
+    if chat.get("type") == "private":
+        return message.get("from", {}).get("id") in users
+    return chat.get("type") in {"group", "supergroup"} and chat.get("id") in chats
+
+
+def handle_message(db, token, message, update_id, username, host, projects, users, chats):
+    chat = message["chat"]
+    chat_id = chat["id"]
+    message_id = message["message_id"]
+    if not allowed(message, users, chats):
+        return
+
+    text = message.get("text") or message.get("caption", "")
+    if chat["type"] != "private":
+        mention = re.search(
+            rf"(?:^/review|(?<![\w@]))@{re.escape(username)}(?!\w)",
+            text.strip(), re.IGNORECASE,
+        )
+        reply_author = message.get("reply_to_message", {}).get("from", {})
+        if not mention and reply_author.get("username", "").lower() != username:
+            return
+
+    logger.info("Telegram message received in chat %s, message %s", chat_id, message_id)
+    link = review_request(text, username)
+    mr = parse_mr(link, host)
+    if mr is None:
+        reply = f"Для ревью отправьте ссылку на MR на {host}."
+    elif mr[0] not in projects:
+        reply = "Проект не разрешён в GITLAB_PROJECTS."
+    elif enqueue(db, update_id, chat_id, *mr):
+        logger.info("Queued MR !%s from chat %s", mr[1], chat_id)
+        reply = "MR добавлен в очередь."
+    else:
+        reply = "Этот запрос уже принят."
+
+    notify(token, chat_id, reply, reply_parameters={"message_id": message_id})
 
 
 def main():
     users = ids("TELEGRAM_USER_IDS")
     chats = ids("TELEGRAM_CHAT_IDS")
     host = os.environ["GITLAB_HOST"].strip().lower()
-    if not users or not host:
-        raise SystemExit("Set TELEGRAM_USER_IDS and GITLAB_HOST")
+    if not host or not (users or chats):
+        raise SystemExit("Set GITLAB_HOST and at least one Telegram user or group ID")
     token = Path(os.environ["TELEGRAM_TOKEN_FILE"]).read_text().strip()
     if not token:
         raise SystemExit("Telegram token is empty")
 
-    db = open_queue(os.environ["DB_PATH"])
+    projects = {path.strip() for path in os.getenv("GITLAB_PROJECTS", "").split(",") if path.strip()}
+    gitlab_token = Path(os.environ["GITLAB_TOKEN_FILE"]).read_text().strip()
+    if not projects or not gitlab_token:
+        raise SystemExit("Set GITLAB_PROJECTS and provide a GitLab token")
+
+    db_path = os.environ["DB_PATH"]
+    db = open_queue(db_path)
+    Thread(
+        target=work, args=(db_path, GitLab(host, gitlab_token), projects, token),
+        daemon=True,
+    ).start()
     offset = 0
+    username = None
     while True:
         try:
+            if username is None:
+                username = telegram(token, "getMe")["username"].lower()
+                logger.info("Polling Telegram as @%s", username)
             updates = telegram(
                 token, "getUpdates", offset=offset, timeout=30,
                 allowed_updates=["message"],
             )
+            logger.info("Telegram polling heartbeat OK, updates=%s", len(updates))
+        except HTTPError as exc:
+            logger.warning("Telegram polling failed: HTTP %s. Retrying in 5 seconds.", exc.code)
+            time.sleep(5)
+            continue
         except (URLError, TimeoutError, RuntimeError):
-            print("Telegram polling failed. Retrying in 5 seconds.")
+            logger.warning("Telegram polling failed: connection or API error. Retrying in 5 seconds.")
             time.sleep(5)
             continue
 
         for update in updates:
             offset = update["update_id"] + 1
-            message = update.get("message", {})
-            chat = message.get("chat", {})
-            private = chat.get("type") == "private"
-            if message.get("from", {}).get("id") not in users:
-                continue
-            if not private and chat.get("id") not in chats:
-                continue
-            mr = parse_mr(message.get("text", ""), host, private)
-            if mr and enqueue(db, update["update_id"], chat["id"], *mr):
-                try:
-                    telegram(
-                        token, "sendMessage", chat_id=chat["id"],
-                        text="MR добавлен в очередь.",
-                    )
-                except (URLError, TimeoutError, RuntimeError):
-                    print("Could not send Telegram confirmation.")
+            if "message" in update:
+                handle_message(
+                    db, token, update["message"], update["update_id"],
+                    username, host, projects, users, chats,
+                )
 
 
 if __name__ == "__main__":
+    handler = logging.StreamHandler()
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ",
+    )
+    formatter.converter = time.gmtime
+    handler.setFormatter(formatter)
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     main()

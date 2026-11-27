@@ -6,10 +6,12 @@ services:
     environment:
       DB_PATH: /data/review-bot.sqlite3
       TELEGRAM_TOKEN_FILE: /run/secrets/telegram_token
+      GITLAB_TOKEN_FILE: /run/secrets/gitlab_token
     volumes:
       - data:/data
     secrets:
       - telegram_token
+      - gitlab_token
 
 volumes:
   data:
@@ -17,3 +19,5 @@ volumes:
 secrets:
   telegram_token:
     file: ./.local/telegram-token
+  gitlab_token:
+    file: ./.local/gitlab-token
