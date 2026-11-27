@@ -143,6 +143,10 @@ def load_next(db, gitlab, projects):
     logger.info("GitLab loaded MR !%s, files=%s, incomplete=%s",
                 iid, len(snapshot["diffs"]), snapshot["incomplete"])
     message = f"MR !{iid} загружен. Файлов в ответе GitLab: {len(snapshot['diffs'])}."
+    if snapshot["task_key"]:
+        message += f" Задача: {snapshot['task_key']}."
+    else:
+        message += " Не удалось определить задачу. Вставьте ссылку на задачу в описание MR и отправьте ссылку на MR ещё раз."
     if snapshot["incomplete"]:
         message += " GitLab вернул неполный diff."
     return chat_id, message
@@ -217,10 +221,12 @@ def main():
     if not projects or not gitlab_token:
         raise SystemExit("Set GITLAB_PROJECTS and provide a GitLab token")
 
+    tracker_host = os.getenv("TRACKER_HOST", "tracker.yandex.ru").strip().lower()
+    gitlab = GitLab(host, gitlab_token, tracker_host)
     db_path = os.environ["DB_PATH"]
     db = open_queue(db_path)
     Thread(
-        target=work, args=(db_path, GitLab(host, gitlab_token), projects, token),
+        target=work, args=(db_path, gitlab, projects, token),
         daemon=True,
     ).start()
     offset = 0

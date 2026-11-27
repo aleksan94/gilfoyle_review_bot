@@ -1,6 +1,28 @@
 import json
-from urllib.parse import quote
+import re
+from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+TASK_KEY = r"[A-Z0-9]+-[0-9]+"
+
+
+def find_task_key(title, description, tracker_host):
+    title_match = re.match(rf"({TASK_KEY}):", title.lstrip())
+    if title_match:
+        return title_match[1]
+
+    link = description.strip()
+    if not tracker_host or not link or any(char.isspace() for char in link):
+        return None
+    try:
+        url = urlsplit(link)
+    except ValueError:
+        return None
+    if url.scheme != "https" or url.netloc.lower() != tracker_host:
+        return None
+    path_match = re.fullmatch(rf"/({TASK_KEY})/?", url.path)
+    return path_match[1] if path_match else None
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -9,9 +31,10 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class GitLab:
-    def __init__(self, host, token):
+    def __init__(self, host, token, tracker_host=""):
         self.base_url = f"https://{host}/api/v4"
         self.token = token
+        self.tracker_host = tracker_host
         self.opener = build_opener(NoRedirect())
 
     def get(self, path):
@@ -44,11 +67,13 @@ class GitLab:
             or int(size) > len(diffs)
             or any(diff.get("collapsed") or diff.get("too_large") for diff in diffs)
         )
+        description = mr.get("description") or ""
         return {
             "project_id": mr["project_id"],
             "iid": mr["iid"],
             "title": mr["title"],
-            "description": mr.get("description") or "",
+            "description": description,
+            "task_key": find_task_key(mr["title"], description, self.tracker_host),
             "source_branch": mr["source_branch"],
             "version_id": version_id,
             "diff_refs": refs,
