@@ -1,5 +1,6 @@
 **
 !bot.py
 !gitlab.py
+!git_repository.py
 !tracker.py
 !Dockerfile

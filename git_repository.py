@@ -1,0 +1,112 @@
+import base64
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+from contextlib import contextmanager
+from urllib.parse import quote
+
+
+class GitError(RuntimeError):
+    pass
+
+
+class GitRepositoryCache:
+    def __init__(self, root, host, token):
+        self.root = root.resolve()
+        self.host = host
+        credentials = base64.b64encode(f"oauth2:{token}".encode()).decode()
+        self.authorization = f"Authorization: Basic {credentials}"
+
+    def git(self, *args, authenticate=False):
+        env = {
+            **os.environ,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        command = ["git", "-c", "core.hooksPath=/dev/null"]
+        if authenticate:
+            env["REVIEW_BOT_GIT_AUTH"] = self.authorization
+            command += [
+                "--config-env=http.extraHeader=REVIEW_BOT_GIT_AUTH",
+                "-c", "http.followRedirects=false",
+            ]
+        try:
+            result = subprocess.run(
+                [*command, *args], env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                check=True, timeout=180, text=True,
+            )
+        except subprocess.TimeoutExpired:
+            raise GitError("Истекло время ожидания Git.") from None
+        except (OSError, subprocess.CalledProcessError):
+            raise GitError("Команда Git завершилась ошибкой.") from None
+        return result.stdout.strip()
+
+    def cleanup(self, directory):
+        repository = directory / "repository.git"
+        checkout = directory / "checkout"
+        if checkout.exists() or (repository / "worktrees").is_dir():
+            try:
+                self.git("-C", repository, "worktree", "remove", "--force", "--force", checkout)
+            except GitError:
+                if checkout.exists():
+                    shutil.rmtree(checkout)
+        if (repository / "worktrees").is_dir():
+            self.git("-C", repository, "worktree", "prune", "--expire=now")
+
+    def cleanup_stale(self):
+        for directory in self.root.glob("*"):
+            if re.fullmatch(r"[0-9a-f]{64}", directory.name) and (directory / "repository.git").is_dir():
+                self.cleanup(directory)
+
+    def fetch(self, repository, remote, ref):
+        self.git("-C", repository, "fetch", "--no-tags", "--no-recurse-submodules",
+                 "--", remote, ref, authenticate=True)
+
+    def has_commit(self, repository, sha):
+        try:
+            return self.git("-C", repository, "cat-file", "-t", sha) == "commit"
+        except GitError:
+            return False
+
+    @contextmanager
+    def checkout(self, project, iid, diff_refs):
+        head = diff_refs["head_sha"]
+        base = diff_refs["base_sha"]
+        if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (head, base)):
+            raise GitError("GitLab вернул некорректный SHA.")
+        directory = self.root / hashlib.sha256(f"{self.host}/{project}".encode()).hexdigest()
+        repository = directory / "repository.git"
+        checkout = directory / "checkout"
+        directory.mkdir(parents=True, exist_ok=True)
+        if not (repository / "HEAD").is_file():
+            self.git("init", "--bare", repository)
+        self.cleanup(directory)
+
+        remote = f"https://{self.host}/{quote(project, safe='/')}.git"
+        if not self.has_commit(repository, head):
+            try:
+                self.fetch(repository, remote, f"refs/merge-requests/{iid}/head")
+            except GitError:
+                pass
+            if not self.has_commit(repository, head):
+                try:
+                    self.fetch(repository, remote, head)
+                except GitError:
+                    raise GitError("Не удалось получить сохранённый коммит MR из GitLab.") from None
+        if not self.has_commit(repository, base):
+            try:
+                self.fetch(repository, remote, base)
+            except GitError:
+                raise GitError("Не удалось получить базовый коммит diff из GitLab.") from None
+
+        try:
+            self.git("-C", repository, "worktree", "add", "--detach", checkout, head)
+            if self.git("-C", checkout, "rev-parse", "HEAD") != head:
+                raise GitError("SHA рабочей копии отличается от версии diff.")
+            yield checkout
+        finally:
+            self.cleanup(directory)

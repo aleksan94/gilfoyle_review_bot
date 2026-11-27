@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 
 from gitlab import GitLab
+from git_repository import GitError, GitRepositoryCache
 from tracker import Tracker
 
 
@@ -119,15 +120,48 @@ def load_task_context(tracker, key, iid):
     return context, None
 
 
-def load_next(db, gitlab, projects, tracker=None):
+def prepare_repository(db, repositories, update_id, project, iid, snapshot):
+    try:
+        with repositories.checkout(project, iid, snapshot["diff_refs"]):
+            # The review will read the working tree inside this context.
+            logger.info("Git checkout verified for MR !%s", iid)
+    except (GitError, OSError) as exc:
+        snapshot["repository_error"] = (
+            str(exc) if isinstance(exc, GitError) else "Не удалось подготовить каталог Git."
+        )
+        logger.warning("Git checkout failed for MR !%s: %s", iid, snapshot["repository_error"])
+
+    with db:
+        db.execute(
+            "UPDATE gitlab_results SET snapshot = ? WHERE update_id = ?",
+            (json.dumps(snapshot, ensure_ascii=False), update_id),
+        )
+        db.execute(
+            "UPDATE review_jobs SET status = ? WHERE update_id = ?",
+            ("git_failed" if "repository_error" in snapshot else "gitlab_loaded", update_id),
+        )
+
+
+def load_next(db, gitlab, projects, tracker=None, repositories=None):
     job = db.execute("""
-        SELECT update_id, chat_id, project, mr_iid
-        FROM review_jobs WHERE status = 'pending' ORDER BY update_id LIMIT 1
+        SELECT j.update_id, j.chat_id, j.project, j.mr_iid, j.status, r.snapshot
+        FROM review_jobs j LEFT JOIN gitlab_results r ON r.update_id = j.update_id
+        WHERE j.status IN ('pending', 'git_pending')
+        ORDER BY j.update_id LIMIT 1
     """).fetchone()
     if job is None:
         return None
 
-    update_id, chat_id, project, iid = job
+    update_id, chat_id, project, iid, status, saved_snapshot = job
+    if status == "git_pending":
+        snapshot = json.loads(saved_snapshot)
+        if project not in projects or repositories is None:
+            with db:
+                db.execute("UPDATE review_jobs SET status = 'git_failed' WHERE update_id = ?", (update_id,))
+            return chat_id, f"Не удалось подготовить рабочую копию MR !{iid}. Проверьте настройки проекта."
+        prepare_repository(db, repositories, update_id, project, iid, snapshot)
+        return chat_id, loaded_message(iid, snapshot, repository_checked=True)
+
     logger.info("Loading MR !%s from GitLab for chat %s", iid, chat_id)
     snapshot = error = None
     try:
@@ -155,15 +189,24 @@ def load_next(db, gitlab, projects, tracker=None):
             "INSERT INTO gitlab_results (update_id, snapshot, error) VALUES (?, ?, ?)",
             (update_id, json.dumps(snapshot, ensure_ascii=False) if snapshot else None, error),
         )
+        status = "gitlab_failed" if error else "gitlab_loaded"
+        if not error and repositories is not None:
+            status = "git_pending"
         db.execute(
             "UPDATE review_jobs SET status = ? WHERE update_id = ?",
-            ("gitlab_failed" if error else "gitlab_loaded", update_id),
+            (status, update_id),
         )
     if error:
         logger.warning("GitLab load failed for MR !%s: %s", iid, error)
         return chat_id, f"Не удалось загрузить MR !{iid}. {error}"
     logger.info("GitLab loaded MR !%s, files=%s, incomplete=%s",
                 iid, len(snapshot["diffs"]), snapshot["incomplete"])
+    if status == "git_pending":
+        prepare_repository(db, repositories, update_id, project, iid, snapshot)
+    return chat_id, loaded_message(iid, snapshot, repository_checked=status == "git_pending")
+
+
+def loaded_message(iid, snapshot, repository_checked):
     message = f"MR !{iid} загружен. Файлов в ответе GitLab: {len(snapshot['diffs'])}."
     if snapshot["task_key"]:
         message += f" Задача: {snapshot['task_key']}."
@@ -177,13 +220,17 @@ def load_next(db, gitlab, projects, tracker=None):
         message += " Не удалось определить задачу. Вставьте ссылку на задачу в описание MR и отправьте ссылку на MR ещё раз."
     if snapshot["incomplete"]:
         message += " GitLab вернул неполный diff."
-    return chat_id, message
+    if "repository_error" in snapshot:
+        message += f" Рабочая копия Git не подготовлена. {snapshot['repository_error']}"
+    elif repository_checked:
+        message += " Рабочая копия Git проверена по SHA."
+    return message
 
 
-def work(db_path, gitlab, projects, telegram_token, tracker=None):
+def work(db_path, gitlab, projects, telegram_token, tracker=None, repositories=None):
     with closing(open_queue(db_path)) as db:
         while True:
-            result = load_next(db, gitlab, projects, tracker)
+            result = load_next(db, gitlab, projects, tracker, repositories)
             if result is None:
                 time.sleep(1)
             else:
@@ -267,9 +314,14 @@ def main():
     gitlab = GitLab(host, gitlab_token, tracker_host)
     tracker = configure_tracker()
     db_path = os.environ["DB_PATH"]
+    repositories = GitRepositoryCache(Path(db_path).parent / "git", host, gitlab_token)
+    try:
+        repositories.cleanup_stale()
+    except (GitError, OSError):
+        raise SystemExit("Не удалось очистить оставшиеся рабочие копии Git.") from None
     db = open_queue(db_path)
     Thread(
-        target=work, args=(db_path, gitlab, projects, token, tracker),
+        target=work, args=(db_path, gitlab, projects, token, tracker, repositories),
         daemon=True,
     ).start()
     offset = 0
