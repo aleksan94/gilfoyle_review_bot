@@ -1,0 +1,10 @@
+services:
+  bot:
+    environment:
+      REVIEW_API_TOKEN_FILE: /run/secrets/review_api_token
+    secrets:
+      - review_api_token
+
+secrets:
+  review_api_token:
+    file: ./.local/review-api-token

@@ -19,7 +19,7 @@ class GitRepositoryCache:
         credentials = base64.b64encode(f"oauth2:{token}".encode()).decode()
         self.authorization = f"Authorization: Basic {credentials}"
 
-    def git(self, *args, authenticate=False):
+    def git(self, *args, authenticate=False, strip=True):
         env = {
             **os.environ,
             "GIT_TERMINAL_PROMPT": "0",
@@ -37,13 +37,13 @@ class GitRepositoryCache:
             result = subprocess.run(
                 [*command, *args], env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                check=True, timeout=180, text=True,
+                check=True, timeout=180, encoding="utf-8", errors="replace",
             )
         except subprocess.TimeoutExpired:
             raise GitError("Истекло время ожидания Git.") from None
         except (OSError, subprocess.CalledProcessError):
             raise GitError("Команда Git завершилась ошибкой.") from None
-        return result.stdout.strip()
+        return result.stdout.strip() if strip else result.stdout
 
     def cleanup(self, directory):
         repository = directory / "repository.git"
@@ -65,6 +65,12 @@ class GitRepositoryCache:
     def fetch(self, repository, remote, ref):
         self.git("-C", repository, "fetch", "--no-tags", "--no-recurse-submodules",
                  "--", remote, ref, authenticate=True)
+
+    def diff(self, checkout, base, head):
+        return self.git(
+            "-C", checkout, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+            "--no-relative", "--full-index", base, head, "--", strip=False,
+        )
 
     def has_commit(self, repository, sha):
         try:

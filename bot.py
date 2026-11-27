@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 
 from gitlab import GitLab
 from git_repository import GitError, GitRepositoryCache
+from review import ReviewError, Reviewer
 from tracker import Tracker
 
 
@@ -120,12 +121,24 @@ def load_task_context(tracker, key, iid):
     return context, None
 
 
-def prepare_repository(db, repositories, update_id, project, iid, snapshot):
+def prepare_repository(db, repositories, update_id, project, iid, snapshot, reviewer=None):
+    status = "gitlab_loaded"
     try:
-        with repositories.checkout(project, iid, snapshot["diff_refs"]):
-            # The review will read the working tree inside this context.
+        with repositories.checkout(project, iid, snapshot["diff_refs"]) as checkout:
             logger.info("Git checkout verified for MR !%s", iid)
+            if reviewer is not None:
+                refs = snapshot["diff_refs"]
+                diff = repositories.diff(checkout, refs["base_sha"], refs["head_sha"])
+                snapshot["review"] = reviewer.review(checkout, snapshot, project, diff)
+                status = "review_completed"
+                logger.info("Review completed for MR !%s", iid)
+    except ReviewError as exc:
+        snapshot["review_error"] = str(exc)
+        status = "review_failed"
+        logger.warning("Review failed for MR !%s: %s", iid, exc)
     except (GitError, OSError) as exc:
+        snapshot.pop("review", None)
+        status = "git_failed"
         snapshot["repository_error"] = (
             str(exc) if isinstance(exc, GitError) else "Не удалось подготовить каталог Git."
         )
@@ -138,11 +151,11 @@ def prepare_repository(db, repositories, update_id, project, iid, snapshot):
         )
         db.execute(
             "UPDATE review_jobs SET status = ? WHERE update_id = ?",
-            ("git_failed" if "repository_error" in snapshot else "gitlab_loaded", update_id),
+            (status, update_id),
         )
 
 
-def load_next(db, gitlab, projects, tracker=None, repositories=None):
+def load_next(db, gitlab, projects, tracker=None, repositories=None, reviewer=None):
     job = db.execute("""
         SELECT j.update_id, j.chat_id, j.project, j.mr_iid, j.status, r.snapshot
         FROM review_jobs j LEFT JOIN gitlab_results r ON r.update_id = j.update_id
@@ -159,7 +172,7 @@ def load_next(db, gitlab, projects, tracker=None, repositories=None):
             with db:
                 db.execute("UPDATE review_jobs SET status = 'git_failed' WHERE update_id = ?", (update_id,))
             return chat_id, f"Не удалось подготовить рабочую копию MR !{iid}. Проверьте настройки проекта."
-        prepare_repository(db, repositories, update_id, project, iid, snapshot)
+        prepare_repository(db, repositories, update_id, project, iid, snapshot, reviewer)
         return chat_id, loaded_message(iid, snapshot, repository_checked=True)
 
     logger.info("Loading MR !%s from GitLab for chat %s", iid, chat_id)
@@ -202,7 +215,7 @@ def load_next(db, gitlab, projects, tracker=None, repositories=None):
     logger.info("GitLab loaded MR !%s, files=%s, incomplete=%s",
                 iid, len(snapshot["diffs"]), snapshot["incomplete"])
     if status == "git_pending":
-        prepare_repository(db, repositories, update_id, project, iid, snapshot)
+        prepare_repository(db, repositories, update_id, project, iid, snapshot, reviewer)
     return chat_id, loaded_message(iid, snapshot, repository_checked=status == "git_pending")
 
 
@@ -224,17 +237,27 @@ def loaded_message(iid, snapshot, repository_checked):
         message += f" Рабочая копия Git не подготовлена. {snapshot['repository_error']}"
     elif repository_checked:
         message += " Рабочая копия Git проверена по SHA."
+    if "review" in snapshot:
+        message += f"\n\nРевью MR !{iid}\n{snapshot['review']}"
+    elif "review_error" in snapshot:
+        message += f"\n\nНе удалось выполнить ревью. {snapshot['review_error']}"
     return message
 
 
-def work(db_path, gitlab, projects, telegram_token, tracker=None, repositories=None):
+def work(db_path, gitlab, projects, telegram_token, tracker=None, repositories=None, reviewer=None):
     with closing(open_queue(db_path)) as db:
         while True:
-            result = load_next(db, gitlab, projects, tracker, repositories)
+            result = load_next(db, gitlab, projects, tracker, repositories, reviewer)
             if result is None:
                 time.sleep(1)
             else:
-                notify(telegram_token, *result)
+                chat_id, message = result
+                while message:
+                    end = min(len(message), 2000)
+                    if end < len(message):
+                        end = message.rfind("\n", 1000, end) + 1 or end
+                    notify(telegram_token, chat_id, message[:end])
+                    message = message[end:]
 
 
 def ids(name):
@@ -253,6 +276,23 @@ def configure_tracker():
     if not token:
         raise SystemExit("Tracker token is empty")
     return Tracker(token, org_id or cloud_org_id, cloud_org=bool(cloud_org_id))
+
+
+def configure_reviewer():
+    endpoint = os.getenv("REVIEW_API_URL", "").strip()
+    model = os.getenv("REVIEW_MODEL", "").strip()
+    token_file = os.getenv("REVIEW_API_TOKEN_FILE", "").strip()
+    if not (endpoint or model or token_file):
+        return None
+    url = urlsplit(endpoint)
+    if url.scheme != "https" or not url.hostname or url.username or url.password or url.fragment:
+        raise SystemExit("Set REVIEW_API_URL to an HTTPS Chat Completions endpoint")
+    if not model or not token_file:
+        raise SystemExit("Set REVIEW_MODEL and REVIEW_API_TOKEN_FILE")
+    token = Path(token_file).read_text().strip()
+    if not token:
+        raise SystemExit("Review API token is empty")
+    return Reviewer(endpoint, model, token)
 
 
 def allowed(message, users, chats):
@@ -313,6 +353,7 @@ def main():
     tracker_host = os.getenv("TRACKER_HOST", "tracker.yandex.ru").strip().lower()
     gitlab = GitLab(host, gitlab_token, tracker_host)
     tracker = configure_tracker()
+    reviewer = configure_reviewer()
     db_path = os.environ["DB_PATH"]
     repositories = GitRepositoryCache(Path(db_path).parent / "git", host, gitlab_token)
     try:
@@ -321,7 +362,7 @@ def main():
         raise SystemExit("Не удалось очистить оставшиеся рабочие копии Git.") from None
     db = open_queue(db_path)
     Thread(
-        target=work, args=(db_path, gitlab, projects, token, tracker, repositories),
+        target=work, args=(db_path, gitlab, projects, token, tracker, repositories, reviewer),
         daemon=True,
     ).start()
     offset = 0
