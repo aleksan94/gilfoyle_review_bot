@@ -14,9 +14,31 @@
 
 Команда `docker compose logs -f bot` показывает успешные циклы опроса Telegram (`heartbeat OK`), входящие сообщения, отправленные ответы и результаты загрузки из GitLab.
 
+## Сбор контекста из Яндекс Трекера
+
+1. Сохраните OAuth-токен с доступом на чтение задач в `.local/tracker-token`.
+2. Укажите в `.env` один идентификатор организации. Для Яндекс 360 используйте `TRACKER_ORG_ID`, для Yandex Identity Hub — `TRACKER_CLOUD_ORG_ID`.
+3. Добавьте в `.env` список Compose-файлов. Для Трекера:
+
+   ```dotenv
+   COMPOSE_FILE=compose.yaml:compose.tracker.yaml
+   ```
+
+   Для Трекера и прокси, если создан локальный `compose.override.yaml`:
+
+   ```dotenv
+   COMPOSE_FILE=compose.yaml:compose.tracker.yaml:compose.override.yaml
+   ```
+
+4. Примените изменения командой `docker compose up -d --build`.
+
+Бот сохраняет заголовок, описание и все страницы комментариев в SQLite вместе со снимком MR. В Telegram отображается число комментариев или причина ошибки загрузки.
+
+Compose объединяет файлы в порядке перечисления. Последний файл может переопределить параметры из предыдущих. При заданном `COMPOSE_FILE` локальный `compose.override.yaml` подключается только если он указан в списке.
+
 ## Прокси для Docker
 
-Если прокси доступен на loopback хоста Docker, скопируйте `compose.override.yaml.example` в `compose.override.yaml`. Compose подхватывает этот файл автоматически. Шаблон использует `network_mode: host` и требует поддержки этого режима со стороны Docker.
+Если прокси доступен на loopback хоста Docker, скопируйте `compose.override.yaml.example` в `compose.override.yaml`. Когда `COMPOSE_FILE` не задан, Compose подхватывает этот файл автоматически. Шаблон использует `network_mode: host` и требует поддержки этого режима со стороны Docker.
 
 В `.env` укажите адрес HTTP-прокси. Например, для проверенной конфигурации с портом 10808:
 

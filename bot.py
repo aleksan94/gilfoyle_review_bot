@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 
 from gitlab import GitLab
+from tracker import Tracker
 
 
 logger = logging.getLogger(__name__)
@@ -104,7 +105,21 @@ def notify(token, chat_id, message, **params):
         logger.info("Telegram reply sent to chat %s, message %s", chat_id, sent["message_id"])
 
 
-def load_next(db, gitlab, projects):
+def load_task_context(tracker, key, iid):
+    try:
+        context = tracker.context(key)
+    except HTTPError as exc:
+        return None, f"Трекер вернул HTTP {exc.code}."
+    except (URLError, TimeoutError):
+        return None, "Трекер недоступен."
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None, "Трекер вернул неожиданный ответ."
+
+    logger.info("Tracker context loaded for MR !%s, comments=%s", iid, len(context["comments"]))
+    return context, None
+
+
+def load_next(db, gitlab, projects, tracker=None):
     job = db.execute("""
         SELECT update_id, chat_id, project, mr_iid
         FROM review_jobs WHERE status = 'pending' ORDER BY update_id LIMIT 1
@@ -128,6 +143,13 @@ def load_next(db, gitlab, projects):
     except RuntimeError as exc:
         error = str(exc)
 
+    if snapshot and snapshot["task_key"] and tracker is not None:
+        context, tracker_error = load_task_context(tracker, snapshot["task_key"], iid)
+        snapshot["task_context"] = context
+        if tracker_error:
+            snapshot["tracker_error"] = tracker_error
+            logger.warning("Tracker load failed for MR !%s: %s", iid, tracker_error)
+
     with db:
         db.execute(
             "INSERT INTO gitlab_results (update_id, snapshot, error) VALUES (?, ?, ?)",
@@ -145,6 +167,12 @@ def load_next(db, gitlab, projects):
     message = f"MR !{iid} загружен. Файлов в ответе GitLab: {len(snapshot['diffs'])}."
     if snapshot["task_key"]:
         message += f" Задача: {snapshot['task_key']}."
+        if "tracker_error" in snapshot:
+            message += f" Контекст задачи не загружен. {snapshot['tracker_error']}"
+        elif "task_context" in snapshot:
+            message += f" Контекст задачи загружен. Комментариев: {len(snapshot['task_context']['comments'])}."
+        else:
+            message += " Подключение к API Трекера не настроено."
     else:
         message += " Не удалось определить задачу. Вставьте ссылку на задачу в описание MR и отправьте ссылку на MR ещё раз."
     if snapshot["incomplete"]:
@@ -152,10 +180,10 @@ def load_next(db, gitlab, projects):
     return chat_id, message
 
 
-def work(db_path, gitlab, projects, telegram_token):
+def work(db_path, gitlab, projects, telegram_token, tracker=None):
     with closing(open_queue(db_path)) as db:
         while True:
-            result = load_next(db, gitlab, projects)
+            result = load_next(db, gitlab, projects, tracker)
             if result is None:
                 time.sleep(1)
             else:
@@ -164,6 +192,20 @@ def work(db_path, gitlab, projects, telegram_token):
 
 def ids(name):
     return {int(value) for value in os.getenv(name, "").split(",") if value.strip()}
+
+
+def configure_tracker():
+    token_file = os.getenv("TRACKER_TOKEN_FILE", "").strip()
+    org_id = os.getenv("TRACKER_ORG_ID", "").strip()
+    cloud_org_id = os.getenv("TRACKER_CLOUD_ORG_ID", "").strip()
+    if not (token_file or org_id or cloud_org_id):
+        return None
+    if not token_file or bool(org_id) == bool(cloud_org_id):
+        raise SystemExit("Set TRACKER_TOKEN_FILE and exactly one Tracker organization ID")
+    token = Path(token_file).read_text().strip()
+    if not token:
+        raise SystemExit("Tracker token is empty")
+    return Tracker(token, org_id or cloud_org_id, cloud_org=bool(cloud_org_id))
 
 
 def allowed(message, users, chats):
@@ -223,10 +265,11 @@ def main():
 
     tracker_host = os.getenv("TRACKER_HOST", "tracker.yandex.ru").strip().lower()
     gitlab = GitLab(host, gitlab_token, tracker_host)
+    tracker = configure_tracker()
     db_path = os.environ["DB_PATH"]
     db = open_queue(db_path)
     Thread(
-        target=work, args=(db_path, gitlab, projects, token),
+        target=work, args=(db_path, gitlab, projects, token, tracker),
         daemon=True,
     ).start()
     offset = 0

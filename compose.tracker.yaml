@@ -1,0 +1,10 @@
+services:
+  bot:
+    environment:
+      TRACKER_TOKEN_FILE: /run/secrets/tracker_token
+    secrets:
+      - tracker_token
+
+secrets:
+  tracker_token:
+    file: ./.local/tracker-token
