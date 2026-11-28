@@ -1,0 +1,9 @@
+services:
+  bot:
+    environment:
+      SSL_CERT_FILE: /etc/review-bot/ca-bundle.pem
+      REQUESTS_CA_BUNDLE: /etc/review-bot/ca-bundle.pem
+      CURL_CA_BUNDLE: /etc/review-bot/ca-bundle.pem
+      GIT_SSL_CAINFO: /etc/review-bot/ca-bundle.pem
+    volumes:
+      - ./.local/ca-bundle.pem:/etc/review-bot/ca-bundle.pem:ro

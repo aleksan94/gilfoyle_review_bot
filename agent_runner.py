@@ -1,0 +1,69 @@
+"""Entry point for the isolated PR-Agent 0.50.0 CLI process."""
+import json
+import sys
+from copy import copy
+from pathlib import Path
+
+from pr_agent.algo import pr_processing
+from pr_agent.algo.types import EDIT_TYPE
+from pr_agent.algo.run_details import get_run_details
+from pr_agent.cli import run
+from pr_agent.git_providers.gitlab_provider import GitLabProvider
+from pr_agent.tools.pr_reviewer import PRReviewer
+
+
+def main():
+    snapshot_path, metadata_path, *args = sys.argv[1:]
+    snapshot = json.loads(Path(snapshot_path).read_text())
+    prepare_review = PRReviewer._prepare_pr_review
+    render_patch = pr_processing.decouple_and_convert_to_hunks_with_lines_numbers
+
+    def saved_changes(provider):
+        refs = snapshot["diff_refs"]
+        if provider.mr.diff_refs != refs:
+            raise RuntimeError("MR changed")
+        return {
+            "changes": [dict(diff) for diff in snapshot["diffs"]],
+            "diff_refs": refs,
+            "changes_count": str(len(snapshot["diffs"])),
+        }
+
+    def prepare_with_coverage(reviewer):
+        result = prepare_review(reviewer)
+        details = get_run_details()
+        files = reviewer.git_provider.get_diff_files()
+        prompts = (
+            [reviewer._chunked_patches_diff_list[index] for index in reviewer._chunked_results]
+            if reviewer.review_chunk_count > 1 else [reviewer.patches_diff or ""]
+        )
+        rendered = {line for prompt in prompts for line in prompt.splitlines() if line.startswith("## File: ")}
+        Path(metadata_path).write_text(json.dumps({
+            "total_chunks": reviewer.review_chunk_count,
+            "failed_chunks": reviewer.review_failed_chunk_count,
+            "input_files": [
+                file.filename for file in files
+                if file.patch and not file.content_fetch_failed and f"## File: '{file.filename.strip()}'" in rendered
+            ],
+            "successful_requests": details.num_ai_calls if details else None,
+        }))
+        return result
+
+    def preserve_deletions(patch, _base, _head, _name, _edit_type=None):
+        return patch
+
+    def render_with_deletions(patch, file):
+        # The stock formatter turns whole-file deletions into filename notices.
+        if file.edit_type == EDIT_TYPE.DELETED:
+            file = copy(file)
+            file.edit_type = EDIT_TYPE.MODIFIED
+        return render_patch(patch, file)
+
+    GitLabProvider._get_merge_request_changes = saved_changes
+    pr_processing.handle_patch_deletions = preserve_deletions
+    pr_processing.decouple_and_convert_to_hunks_with_lines_numbers = render_with_deletions
+    PRReviewer._prepare_pr_review = prepare_with_coverage
+    return run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,36 @@
+[telegram]
+token_file = "/run/secrets/telegram_token"
+user_ids = [123456789]
+chat_ids = [-1001234567890]
+
+[gitlab.company]
+host = "gitlab.example.com"
+# api_url = "https://gitlab.example.com/api/v4"
+token_file = "/run/secrets/gitlab_token"
+# write_token_file = "/run/secrets/gitlab_write_token"
+
+[tracker.company]
+host = "tracker.yandex.ru"
+token_file = "/run/secrets/tracker_token"
+org_id = "123456"
+# cloud_org = true
+
+[review.opencode]
+url = "https://opencode.ai/zen/go/v1/chat/completions"
+model = "deepseek-v4.1-flash"
+token_file = "/run/secrets/review_api_token"
+
+[[projects]]
+gitlab = "company"
+path = "group/project"
+tracker = "company"
+review = "opencode"
+chat_ids = [-1001234567890]
+task_pattern = 'CRM-[0-9]+'
+publication = "manual"
+
+[[projects]]
+gitlab = "company"
+path = "group/other-project"
+review = "opencode"
+publication = "disabled"

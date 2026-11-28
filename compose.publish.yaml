@@ -1,0 +1,10 @@
+services:
+  bot:
+    environment:
+      GITLAB_WRITE_TOKEN_FILE: /run/secrets/gitlab_write_token
+    secrets:
+      - gitlab_write_token
+
+secrets:
+  gitlab_write_token:
+    file: ./.local/gitlab-write-token

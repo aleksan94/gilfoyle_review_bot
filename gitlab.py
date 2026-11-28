@@ -1,28 +1,25 @@
 import json
 import re
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
-TASK_KEY = r"[A-Z0-9]+-[0-9]+"
+TASK_KEY = r"\b[A-Z0-9]+-[0-9]+\b"
 
 
-def find_task_key(title, description, tracker_host):
-    title_match = re.match(rf"({TASK_KEY}):", title.lstrip())
-    if title_match:
-        return title_match[1]
-
-    link = description.strip()
-    if not tracker_host or not link or any(char.isspace() for char in link):
-        return None
-    try:
-        url = urlsplit(link)
-    except ValueError:
-        return None
-    if url.scheme != "https" or url.netloc.lower() != tracker_host:
-        return None
-    path_match = re.fullmatch(rf"/({TASK_KEY})/?", url.path)
-    return path_match[1] if path_match else None
+def find_task_keys(title, description, branch, tracker_host, pattern=TASK_KEY):
+    keys = []
+    for link in re.findall(r"https://[^\s<>()\[\]\"']+", description):
+        try:
+            url = urlsplit(link.rstrip(".,;"))
+        except ValueError:
+            continue
+        key = url.path.strip("/")
+        if url.netloc.lower() == tracker_host and re.fullmatch(pattern, key):
+            keys.append(key)
+    if not keys:
+        keys.extend(match.group() for text in (title, branch) for match in re.finditer(pattern, text))
+    return list(dict.fromkeys(keys))
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -31,52 +28,92 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class GitLab:
-    def __init__(self, host, token, tracker_host=""):
-        self.base_url = f"https://{host}/api/v4"
+    def __init__(self, host, token, api_url=None, write_token=None):
+        self.web_url = f"https://{host}"
+        self.base_url = (api_url or self.web_url + "/api/v4").rstrip("/")
         self.token = token
-        self.tracker_host = tracker_host
+        self.write_token = write_token
         self.opener = build_opener(NoRedirect())
 
-    def get(self, path):
-        request = Request(
-            self.base_url + path, headers={"PRIVATE-TOKEN": self.token},
-        )
+    def link(self, project, iid):
+        return f"{self.web_url}/{quote(project, safe='/')}/-/merge_requests/{iid}"
+
+    def path(self, project, iid):
+        return f"/projects/{quote(project, safe='')}/merge_requests/{iid}"
+
+    def request(self, path, payload=None, *, write=False):
+        headers = {"PRIVATE-TOKEN": self.token}
+        if payload is not None or write:
+            if not self.write_token:
+                raise RuntimeError("Токен публикации не настроен.")
+            headers = {"PRIVATE-TOKEN": self.write_token, "Content-Type": "application/json"}
+        request = Request(self.base_url + path, headers=headers,
+                          data=json.dumps(payload).encode() if payload is not None else None)
         with self.opener.open(request, timeout=30) as response:
-            return json.load(response)
+            return json.load(response), response.headers
+
+    def get(self, path):
+        return self.request(path)[0]
+
+    def pages(self, path):
+        page = "1"
+        seen = set()
+        while page:
+            if not page.isdecimal() or page in seen:
+                raise ValueError("Некорректная пагинация GitLab.")
+            seen.add(page)
+            separator = "&" if "?" in path else "?"
+            values, headers = self.request(path + separator + urlencode({"per_page": 100, "page": page}))
+            if not isinstance(values, list):
+                raise ValueError("Некорректный ответ GitLab.")
+            yield from values
+            next_page = headers.get("X-Next-Page")
+            if next_page is not None:
+                page = next_page.strip()
+            else:
+                # Some GitLab instances omit pagination headers.
+                page = str(int(page) + 1) if len(values) == 100 else ""
+
+    def is_current(self, project, snapshot):
+        path = self.path(project, snapshot["iid"])
+        versions = self.get(path + "/versions?per_page=1")
+        mr = self.get(path)
+        return bool(versions and versions[0]["id"] == snapshot["version_id"]
+                    and mr.get("diff_refs") == snapshot["diff_refs"]
+                    and mr.get("sha") == snapshot["diff_refs"]["head_sha"])
 
     def snapshot(self, project, iid):
-        path = f"/projects/{quote(project, safe='')}/merge_requests/{iid}"
+        path = self.path(project, iid)
         mr = self.get(path)
         versions = self.get(path + "/versions?per_page=1")
         if not versions:
             raise RuntimeError("Версия diff ещё не готова.")
-
         version_id = int(versions[0]["id"])
         version = self.get(f"{path}/versions/{version_id}")
-        refs = {
-            f"{name}_sha": version[f"{name}_commit_sha"]
-            for name in ("base", "start", "head")
+        refs = {f"{name}_sha": version[f"{name}_commit_sha"] for name in ("base", "start", "head")}
+        diffs = list(self.pages(path + "/diffs"))
+        snapshot = {
+            "project_id": mr["project_id"], "iid": mr["iid"], "title": mr["title"],
+            "description": mr.get("description") or "", "source_branch": mr["source_branch"],
+            "version_id": version_id, "diff_refs": refs, "diffs": diffs,
+            "discussion_ids": [discussion["id"] for discussion in self.discussions(project, iid)],
         }
-        if mr.get("diff_refs") != refs or mr.get("sha") != refs["head_sha"]:
+        if mr.get("diff_refs") != refs or not self.is_current(project, snapshot):
             raise RuntimeError("Версия MR изменилась или diff ещё не готов.")
-        diffs = version["diffs"]
         size = str(version.get("real_size", ""))
-        incomplete = (
-            version.get("state") != "collected"
-            or not size.isdecimal()
-            or int(size) > len(diffs)
-            or any(diff.get("collapsed") or diff.get("too_large") for diff in diffs)
+        snapshot["incomplete"] = (
+            version.get("state") != "collected" or not size.isdecimal()
+            or int(size) != len(diffs) or any(file.get("collapsed") or file.get("too_large") for file in diffs)
         )
-        description = mr.get("description") or ""
-        return {
-            "project_id": mr["project_id"],
-            "iid": mr["iid"],
-            "title": mr["title"],
-            "description": description,
-            "task_key": find_task_key(mr["title"], description, self.tracker_host),
-            "source_branch": mr["source_branch"],
-            "version_id": version_id,
-            "diff_refs": refs,
-            "diffs": diffs,
-            "incomplete": incomplete,
-        }
+        return snapshot
+
+    def discussions(self, project, iid):
+        return self.pages(self.path(project, iid) + "/discussions")
+
+    def writer_id(self):
+        return self.request("/user", write=True)[0]["id"]
+
+    def discuss(self, project, iid, body, position):
+        discussion, _ = self.request(self.path(project, iid) + "/discussions",
+                                     {"body": body, "position": position})
+        return discussion["id"]
