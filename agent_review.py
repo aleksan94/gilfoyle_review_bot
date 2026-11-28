@@ -24,7 +24,10 @@ HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 HEADER = re.compile(r"^\[(minor|major|critical)\]\s*(?:\[(old)\]\s*)?(.+)$", re.I)
 logger = logging.getLogger(__name__)
 
-REVIEW_FORMAT = """Каждый issue_header начинай с [minor], [major] или [critical]. Привязывай
+REVIEW_FORMAT = """Каждый issue_header начинай ровно с одной метки: [minor] для локального дефекта
+с ограниченным эффектом, [major] для существенного нарушения рабочего сценария, [critical] для
+риска потери данных, серьёзного нарушения безопасности или отказа ключевого сценария.
+Сохраняй метки в исходном виде. Привязывай
 замечания к изменённым строкам. Для удалённых строк добавь [old] после серьёзности
 и отсчитывай номера старой стороны от заголовка @@, включая контекст.
 Для безопасной замены одной добавленной строки можно завершить issue_content строкой
@@ -303,6 +306,10 @@ class AgentReviewer:
             except (OSError, ValueError):
                 raise ReviewExportError("Не удалось прочитать JSON PR-Agent.") from None
             result = validate_review(raw, details, snapshot)
+            unknown = sum(finding["severity"] == "unknown" for finding in result["findings"])
+            if unknown:
+                logger.warning("PR-Agent findings without severity: project=%r mr=%s count=%d",
+                               project, snapshot["iid"], unknown)
             result["coverage"]["tracker_truncated"] = bool(task and len(content) > ARTIFACT_LIMIT)
             if result["coverage"]["tracker_truncated"]:
                 result["coverage"]["partial"] = True

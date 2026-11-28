@@ -11,8 +11,24 @@ from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.types import EDIT_TYPE
 from pr_agent.algo.run_details import get_run_details
 from pr_agent.cli import run
+from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.gitlab_provider import GitLabProvider
 from pr_agent.tools.pr_reviewer import PRReviewer
+
+
+def review_prompt_with_severity(template):
+    # Keep the pinned PR-Agent schema and its YAML examples consistent with the bot's parser.
+    return template.replace(
+        'One or two word title for the issue. For example: \'Possible Bug\', etc.',
+        'Issue title starting with exactly one severity prefix: [minor], [major], or [critical]. '
+        'For a finding on a removed line, put [old] immediately after the severity prefix.',
+    ).replace(
+        'issue_header: |\n        Possible Bug',
+        'issue_header: |\n        [major] Ошибка обработки запроса',
+    ).replace(
+        'issue_header: |\n        ...',
+        'issue_header: |\n        [minor] Ошибка отображения',
+    )
 
 
 def main():
@@ -22,6 +38,10 @@ def main():
     render_patch = pr_processing.decouple_and_convert_to_hunks_with_lines_numbers
     chat_completion = LiteLLMAIHandler.chat_completion
     requests = itertools.count(1)
+    settings = get_settings()
+    for part in ("system", "user"):
+        template = settings.pr_review_prompt[part]
+        settings.set(f"PR_REVIEW_PROMPT.{part.upper()}", review_prompt_with_severity(template))
 
     def progress(message):
         with open(progress_path, "a", encoding="utf-8") as stream:
