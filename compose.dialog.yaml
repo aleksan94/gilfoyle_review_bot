@@ -1,0 +1,10 @@
+services:
+  bot:
+    environment:
+      DIALOG_TOKEN_FILE: /run/secrets/dialog_token
+    secrets:
+      - dialog_token
+
+secrets:
+  dialog_token:
+    file: ./.local/dialog-token

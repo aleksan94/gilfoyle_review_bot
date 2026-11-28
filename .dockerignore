@@ -8,3 +8,7 @@
 
 !agent_review.py
 !agent_runner.py
+!dialogue.py
+!prompts/
+!prompts/dialog.txt
+!prompts/review.txt

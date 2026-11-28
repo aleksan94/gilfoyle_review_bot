@@ -10,6 +10,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from dialogue import load_prompt
 from review import ReviewError
 
 
@@ -20,12 +21,7 @@ HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 HEADER = re.compile(r"^\[(minor|major|critical)\]\s*(?:\[(old)\]\s*)?(.+)$", re.I)
 logger = logging.getLogger(__name__)
 
-INSTRUCTIONS = """Пиши по-русски в стиле Гилфойла из «Кремниевой долины».
-Тон сухой, невозмутимый и технически точный. Начинай с конкретной проблемы и
-условия, при котором она проявится. Опиши последствия и предложи исправление.
-Допускается одна короткая колкость про код или ситуацию. Если данных не хватает,
-скажи, что нужно проверить. Определяй серьёзность по последствиям.
-Каждый issue_header начинай с [minor], [major] или [critical]. Привязывай
+REVIEW_FORMAT = """Каждый issue_header начинай с [minor], [major] или [critical]. Привязывай
 замечания к изменённым строкам. Для удалённых строк добавь [old] после серьёзности
 и отсчитывай номера старой стороны от заголовка @@, включая контекст.
 Для безопасной замены одной добавленной строки можно завершить issue_content строкой
@@ -156,12 +152,16 @@ def validate_review(raw, metadata, snapshot):
 
 
 class AgentReviewer:
-    def __init__(self, endpoint, model, token):
+    def __init__(self, endpoint, model, token, *, prompt_file=None, timeout=900, ai_timeout=180, retries=1):
+        self.instructions = load_prompt("review", prompt_file) + "\n\n" + REVIEW_FORMAT
+        self.timeout = timeout
+        self.ai_timeout = ai_timeout
+        self.retries = retries
         self.endpoint = endpoint
         self.model = model
         self.token = token
 
-    def review(self, gitlab, snapshot, project):
+    def review(self, gitlab, snapshot, project, *, cancelled=lambda: False):
         if not gitlab.is_current(project, snapshot):
             raise ReviewError("Версия MR изменилась. Запустите ревью повторно.")
         started = monotonic()
@@ -182,9 +182,9 @@ class AgentReviewer:
                 "CONFIG__REPO_CONTEXT_FILES": "[]", "PR_REVIEWER__REQUIRE_TICKET_ANALYSIS_REVIEW": "false",
                 "PR_REVIEWER__ENABLE_LARGE_PR_CHUNKING": "true",
                 "CONFIG__MODEL": "openai/" + self.model, "CONFIG__FALLBACK_MODELS": "[]",
-                "CONFIG__CUSTOM_MODEL_MAX_TOKENS": "96000", "CONFIG__NUM_RETRIES": "1",
-                "CONFIG__AI_TIMEOUT": "180", "PR_REVIEWER__REQUIRE_MERGE_RECOMMENDATION": "true",
-                "PR_REVIEWER__EXTRA_INSTRUCTIONS": INSTRUCTIONS,
+                "CONFIG__CUSTOM_MODEL_MAX_TOKENS": "96000", "CONFIG__NUM_RETRIES": str(self.retries),
+                "CONFIG__AI_TIMEOUT": str(self.ai_timeout), "PR_REVIEWER__REQUIRE_MERGE_RECOMMENDATION": "true",
+                "PR_REVIEWER__EXTRA_INSTRUCTIONS": self.instructions,
                 "GITLAB__URL": gitlab.base_url.removesuffix("/api/v4"), "GITLAB__AUTH_TYPE": "private_token",
                 "GITLAB__PERSONAL_ACCESS_TOKEN": gitlab.token, "OPENAI__KEY": self.token,
                 "OPENAI__API_BASE": self.endpoint.removesuffix("/chat/completions"),
@@ -211,16 +211,29 @@ class AgentReviewer:
             try:
                 child_log = directory / "runner.log"
                 with child_log.open("wb") as stream:
-                    process = subprocess.run(
+                    with subprocess.Popen(
                         # Keep the bot's gitlab.py off sys.path. PR-Agent imports python-gitlab.
                         [sys.executable, "-P", str(Path(__file__).with_name("agent_runner.py")), str(source),
                          str(metadata), "--pr_url", gitlab.link(project, snapshot["iid"]),
                          "--json-output", str(output), "review"],
                         env=env, cwd=directory, stdin=subprocess.DEVNULL, stdout=stream,
-                        stderr=subprocess.STDOUT, timeout=900, check=False,
-                    )
-            except subprocess.TimeoutExpired:
-                raise ReviewError("Истекло время ожидания PR-Agent.") from None
+                        stderr=subprocess.STDOUT,
+                    ) as process:
+                        deadline = monotonic() + self.timeout
+                        try:
+                            while process.poll() is None:
+                                if cancelled():
+                                    raise ReviewError("Ревью отменено.")
+                                remaining = deadline - monotonic()
+                                if remaining <= 0:
+                                    raise ReviewError("Истекло время ожидания PR-Agent.")
+                                try:
+                                    process.wait(timeout=min(1, remaining))
+                                except subprocess.TimeoutExpired:
+                                    continue
+                        finally:
+                            if process.poll() is None:
+                                process.kill()
             except OSError:
                 raise ReviewError("Не удалось запустить PR-Agent.") from None
             if process.returncode or not output.is_file() or not metadata.is_file():

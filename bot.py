@@ -9,12 +9,14 @@ import tomllib
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from random import choice
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from agent_review import AgentReviewer, ReviewExportError
+from dialogue import configure_dialogue, setting
 from git_repository import GitError, GitRepositoryCache
 from gitlab import TASK_KEY, GitLab, find_task_keys
 from review import ReviewError, Reviewer
@@ -53,7 +55,7 @@ def parse_mr(text, host):
     except ValueError:
         return None
     match = re.fullmatch(
-        r"/([\w.-]+(?:/[\w.-]+)+)/-/merge_requests/([1-9][0-9]*)/?",
+        r"/([\w.-]+(?:/[\w.-]+)+)/-/merge_requests/([1-9][0-9]*)(?:/.*)?",
         url.path,
         re.ASCII,
     )
@@ -65,6 +67,16 @@ def parse_mr(text, host):
     return project, iid
 
 
+def mr_links(text):
+    links = {}
+    for candidate in re.findall(r'https://[^\s<>"\']+', text, re.I):
+        candidate = candidate.rstrip(".,;:!?)]}")
+        host = extract_host(candidate)
+        if mr := parse_mr(candidate, host):
+            links.setdefault((host, *mr), candidate)
+    return list(links.values())
+
+
 def review_request(text, username):
     parts = text.split(maxsplit=1)
     if not parts:
@@ -73,6 +85,65 @@ def review_request(text, username):
     if parts[0].lower() in {"/review", f"/review{mention}", mention}:
         return parts[1].strip() if len(parts) == 2 else ""
     return text.strip()
+
+
+VOICE = {
+    "rate": ("Даже серверу нужно время подумать.", "Пулемётный режим оставим нагрузочным тестам."),
+    "access": ("Права доступа всё ещё существуют.", "Контроль доступа пережил и этот эксперимент."),
+    "timeout": ("Отвечает с энтузиазмом спящего сервера.", "Ожидание ответа перестало быть продуктивным."),
+    "network": ("У сети сегодня собственные планы.", "Связность опять оказалась предположением."),
+    "auth": ("Сервис решил, что мы недостаточно знакомы.", "На этот раз нас остановили у входа."),
+    "upstream": ("Сервис внёс свой вклад в теорию отказов.", "У удалённой стороны своё понимание слова «работает»."),
+    "format": ("Синтаксис оказался слишком амбициозным требованием.", "Пришло что-то, что API называет ответом."),
+    "storage": ("Даже очередь не пережила встречу с реальностью.", "Хранилище решило взять паузу."),
+    "missing": ("Догадки оставим отделу прогнозирования.", "Дайте мне один конкретный объект для эксперимента."),
+    "duplicate": ("Два запроса не делают из одного MR два.", "Параллельную вселенную пока не открываем."),
+    "status": ("Я заглянул в очередь. Она пережила ещё одну минуту.", "Снимок очереди. Даже у хаоса есть порядок."),
+    "review": ("Посмотрим, что известно про этот MR.", "Сверился с машиной. У неё есть протокол."),
+    "cancellation": ("Энтропия подождёт, пока вы подтвердите.", "Отмена тоже заслуживает проверки."),
+    "callback_error": ("Даже у кнопки есть срок годности.", "Эта кнопка уже отработала своё."),
+    "pending": ("Посмотрим, что нам оставили.", "Начнём с инвентаризации."),
+    "tracker_pending": ("Сверим код с тем, что вообще собирались сделать.", "Попробую восстановить замысел по артефактам."),
+    "git_pending": ("Теперь проверим, переживут ли допущения встречу с кодом.", "Посмотрим, что говорит сам diff."),
+    "publish_pending": ("Замечания отправляются по месту назначения.", "Пора перенести наблюдения туда, где меняют код."),
+    "task_choice": ("У этой истории несколько версий.", "Нужна одна версия событий."),
+    "tracker_failed": ("Трекер решил остаться загадкой.", "Контекст сегодня участвует заочно."),
+    "gitlab_failed": ("GitLab осложнил эксперимент на первом шаге.", "До содержимого MR ещё нужно добраться."),
+    "git_failed": ("Репозиторий решил добавить к ревью отдельный квест.", "Код пока остался за дверью."),
+    "review_failed": ("Ревью наткнулось на дефект в собственном процессе.", "Сегодня проверку не прошёл исполнитель."),
+    "review_export_failed": ("Экспорт оказался отдельной проверкой на выживание.", "Артефакт ревью решил не материализоваться."),
+    "publish_failed": ("GitLab с доставкой пока не договорился.", "У анализа и доставки, как выяснилось, разные судьбы."),
+    "publish_stale": ("Ветка успела переписать историю.", "Код уже сменил версию событий."),
+    "gitlab_loaded": ("Материалы есть. Исполнитель пока теоретический.", "Подготовка прошла. Аналитик в этой схеме отсутствует."),
+    "result": ("Вот что получилось.", "Вот сводка после встречи с реальностью."),
+    "unexpected": ("У системы нашлось своё мнение о запросе.", "Эксперимент дал результат. Просто не тот, который хотелось."),
+}
+
+
+def voiced(facts, dialogue=None, *, category="result", context=None):
+    if dialogue:
+        try:
+            intro = " ".join(dialogue.style(facts, context).split())
+            if intro and len(intro) + len(facts) + 2 <= 4096:
+                return f"{intro}\n\n{facts}"
+        except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError, AttributeError) as exc:
+            logger.warning("Dialogue style failed: %s", exc.code if isinstance(exc, HTTPError)
+                           else type(exc).__name__)
+    return f"{choice(VOICE[category])}\n\n{facts}"
+
+
+def failure_voice(exc):
+    if isinstance(exc, HTTPError):
+        return {401: "auth", 403: "auth", 408: "timeout", 429: "rate", 504: "timeout"}.get(exc.code, "upstream")
+    if isinstance(exc, TimeoutError) or (isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, sqlite3.Error):
+        return "storage"
+    if isinstance(exc, OSError):
+        return "network"
+    if isinstance(exc, (ValueError, KeyError, TypeError, IndexError, AttributeError)):
+        return "format"
+    return "unexpected"
 
 
 def notify(token, chat_id, message, **params):
@@ -115,7 +186,11 @@ def configure_reviewer():
     token = Path(token_file).read_text().strip()
     if not token:
         raise SystemExit("Review API token is empty")
-    return make_reviewer(endpoint, model, token, os.getenv("REVIEW_ENGINE", "pr-agent"))
+    return make_reviewer(endpoint, model, token, os.getenv("REVIEW_ENGINE", "pr-agent"), {
+        "prompt_file": os.getenv("REVIEW_PROMPT_FILE"),
+        **{name: int(os.environ["REVIEW_" + name.upper()]) for name in REVIEW_LIMITS
+           if "REVIEW_" + name.upper() in os.environ},
+    })
 
 
 
@@ -144,14 +219,21 @@ def secret(path):
     return value
 
 
-def make_reviewer(endpoint, model, token, engine):
+REVIEW_LIMITS = {"timeout": (900, 1, 7200), "ai_timeout": (180, 1, 1800), "retries": (1, 1, 10)}
+
+
+def make_reviewer(endpoint, model, token, engine, values=None):
     url = urlsplit(endpoint)
     if (url.scheme != "https" or not url.hostname or url.username or url.password
             or url.query or url.fragment or not url.path.endswith("/chat/completions")):
         raise ValueError("Укажите HTTPS endpoint Chat Completions.")
     if engine not in {"pr-agent", "python"} or not model:
         raise ValueError("Проверьте настройки исполнителя и модели.")
-    return (AgentReviewer if engine == "pr-agent" else Reviewer)(endpoint, model, token)
+    if engine == "python":
+        return Reviewer(endpoint, model, token)
+    values = values or {}
+    limits = {name: setting(values, name, *bounds) for name, bounds in REVIEW_LIMITS.items()}
+    return AgentReviewer(endpoint, model, token, prompt_file=values.get("prompt_file"), **limits)
 
 
 def configure_projects(root, config=None):
@@ -189,7 +271,7 @@ def configure_projects(root, config=None):
         }
         reviewers = {
             name: make_reviewer(item["url"], item["model"], secret(item["token_file"]),
-                                item.get("engine", "pr-agent"))
+                                item.get("engine", "pr-agent"), item)
             for name, item in config.get("review", {}).items()
         }
         entries = []
@@ -226,7 +308,7 @@ def open_queue(path):
         )""")
         columns = {row[1] for row in db.execute("PRAGMA table_info(review_jobs)")}
         for name, kind in (("user_id", "INTEGER"), ("started", "REAL"),
-                           ("notice", "INTEGER NOT NULL DEFAULT 0")):
+                           ("notice", "INTEGER NOT NULL DEFAULT 0"), ("running", "INTEGER NOT NULL DEFAULT 0")):
             if name not in columns:
                 db.execute(f"ALTER TABLE review_jobs ADD COLUMN {name} {kind}")
         db.execute("""CREATE TABLE IF NOT EXISTS gitlab_results (
@@ -236,6 +318,13 @@ def open_queue(path):
             update_id INTEGER NOT NULL, finding INTEGER NOT NULL, discussion_id TEXT NOT NULL,
             PRIMARY KEY (update_id, finding)
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS dialogue_turns (
+            update_id INTEGER PRIMARY KEY, chat INTEGER, topic INTEGER, user INTEGER,
+            created REAL, message TEXT, answer TEXT)""")
+        db.execute("""CREATE INDEX IF NOT EXISTS dialogue_scope
+            ON dialogue_turns(chat, topic, user, created)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS queue_confirmations (
+            id INTEGER PRIMARY KEY, chat INTEGER, user INTEGER, expires REAL, targets TEXT)""")
     return db
 
 
@@ -251,20 +340,38 @@ def permits(project, user_id, chat_id, users, chats):
                 (chat_id == user_id or (chat_id in chats and (project.chats is None or chat_id in project.chats))))
 
 
-def enqueue(db, update_id, chat_id, user_id, project, iid):
+def enqueue(db, update_id, chat_id, user_id, project, iid, *, legacy_project=None, user_limit=2147483647, total_limit=2147483647):
     with db:
         result = db.execute("""INSERT INTO review_jobs (update_id, chat_id, user_id, project, mr_iid)
-            VALUES (?, ?, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING""",
-                            (update_id, chat_id, user_id, project, iid))
-    return result.rowcount == 1
+            SELECT ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (
+                SELECT 1 FROM review_jobs
+                WHERE project IN (?, ?) AND mr_iid = ?
+                    AND status IN ('pending', 'tracker_pending', 'git_pending', 'publish_pending')
+            ) AND (SELECT COUNT(*) FROM review_jobs WHERE user_id=? AND
+                    status IN ('pending','tracker_pending','git_pending')) < ?
+              AND (SELECT COUNT(*) FROM review_jobs WHERE
+                    status IN ('pending','tracker_pending','git_pending')) < ?
+            ON CONFLICT(update_id) DO NOTHING""",
+                            (update_id, chat_id, user_id, project, iid, project, legacy_project, iid,
+                             user_id, user_limit, total_limit))
+        if result.rowcount != 1:
+            return None
+        waiting = db.execute("""SELECT 1 FROM review_jobs WHERE update_id != ?
+            AND (running=1 OR status IN ('pending','tracker_pending','git_pending','publish_pending'))
+            LIMIT 1""", (update_id,)).fetchone()
+        return "waiting" if waiting else "ready"
 
 
 def save(db, job_id, status, snapshot=None, error=None, notice=False):
     with db:
+        changed = db.execute("""UPDATE review_jobs SET status=?, notice=?
+            WHERE update_id=? AND status != 'cancelled'""", (status, notice, job_id))
+        if not changed.rowcount:
+            return
         db.execute("""INSERT INTO gitlab_results (update_id, snapshot, error) VALUES (?, ?, ?)
             ON CONFLICT(update_id) DO UPDATE SET snapshot=excluded.snapshot, error=excluded.error""",
                    (job_id, json.dumps(snapshot, ensure_ascii=False) if snapshot is not None else None, error))
-        db.execute("UPDATE review_jobs SET status=?, notice=? WHERE update_id=?", (status, notice, job_id))
 
 
 class StaleReview(RuntimeError):
@@ -410,7 +517,7 @@ def review_summary(snapshot, status, confirmed):
     return text
 
 
-def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, started):
+def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, started, dialogue=None):
     buttons = []
     if status == "task_choice":
         text = "Выберите задачу Трекера."
@@ -438,14 +545,16 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
     if link and status != "denied":
         buttons.append([{"text": label, "url": link}])
     params = {"reply_markup": {"inline_keyboard": buttons}} if buttons else {}
-    if notify(token, chat, f"{label} · {text} ({chartime(started)})", **params):
+    category = "access" if status == "denied" else status if status in VOICE else "result"
+    message = voiced(f"{label} · {text} ({chartime(started)})", dialogue, category=category)
+    if notify(token, chat, message, **params):
         with db:
             db.execute("UPDATE review_jobs SET notice=0 WHERE update_id=? AND status=?", (job_id, status))
         return True
     return False
 
 
-def run_job(db, job, projects, token, users, chats):
+def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stage=False):
     job_id, chat, user, key, iid, status, started, raw = job
     project = resolve_project(projects, key)
     snapshot = json.loads(raw) if raw else None
@@ -457,7 +566,8 @@ def run_job(db, job, projects, token, users, chats):
     stages = {"pending": "Собираю контекст", "tracker_pending": "Собираю контекст",
               "git_pending": "Проверяю код", "publish_pending": "Публикую замечания"}
     stage = stages[status]
-    notify(token, chat, f"MR !{iid} · {stage} ({chartime(started)})")
+    if first_stage and status != "publish_pending":
+        notify(token, chat, voiced(f"MR !{iid} · Взял в работу.", dialogue, category="pending"))
     head = (snapshot or {}).get("diff_refs", {}).get("head_sha")
     logger.info("job=%s project=%s mr=%s head=%s stage=%s", job_id, key, iid, head, status)
     begin = time.monotonic()
@@ -472,7 +582,11 @@ def run_job(db, job, projects, token, users, chats):
         elif status == "git_pending":
             with project.repositories.checkout(project.path, iid, snapshot["diff_refs"]) as checkout:
                 if isinstance(project.reviewer, AgentReviewer):
-                    result = project.reviewer.review(project.gitlab, snapshot, project.path)
+                    result = project.reviewer.review(
+                        project.gitlab, snapshot, project.path,
+                        cancelled=lambda: db.execute("SELECT status FROM review_jobs WHERE update_id=?",
+                                                     (job_id,)).fetchone()[0] == "cancelled",
+                    )
                     snapshot["review"] = result
                     snapshot["publication_key"] = uuid4().hex
                     if project.publication == "disabled" or not project.gitlab.write_token:
@@ -517,19 +631,24 @@ def run_job(db, job, projects, token, users, chats):
                         len(snapshot["review"]["findings"]) - confirmed)
 
 
-def work_once(db, projects, token, users, chats):
+def work_once(db, projects, token, users, chats, dialogue=None):
     job = db.execute("""SELECT j.update_id, j.chat_id, j.user_id, j.project, j.mr_iid,
             j.status, j.started, r.snapshot
         FROM review_jobs j LEFT JOIN gitlab_results r USING(update_id)
-        WHERE j.status IN ('pending','tracker_pending','git_pending','publish_pending')
+        WHERE j.running=0 AND j.status IN ('pending','tracker_pending','git_pending','publish_pending')
         ORDER BY j.update_id LIMIT 1""").fetchone()
     if job:
-        if not job[6]:
-            started = time.time()
-            with db:
-                db.execute("UPDATE review_jobs SET started=? WHERE update_id=?", (started, job[0]))
-            job = (*job[:6], started, job[7])
-        run_job(db, job, projects, token, users, chats)
+        started = job[6] or time.time()
+        with db:
+            claimed = db.execute("""UPDATE review_jobs SET started=?, running=1
+                WHERE update_id=? AND status=? AND running=0""", (started, job[0], job[5])).rowcount
+        if claimed:
+            try:
+                run_job(db, (*job[:6], started, job[7]), projects, token, users, chats, dialogue,
+                        first_stage=job[6] is None)
+            finally:
+                with db:
+                    db.execute("UPDATE review_jobs SET running=0 WHERE update_id=?", (job[0],))
 
     notices = db.execute("""SELECT j.update_id, j.chat_id, j.project, j.mr_iid, j.status,
             r.snapshot, r.error, j.started
@@ -537,11 +656,230 @@ def work_once(db, projects, token, users, chats):
         WHERE j.notice=1 ORDER BY j.update_id""").fetchall()
     for job_id, chat, key, iid, status, raw, error, started in notices:
         send_notice(db, token, job_id, chat, resolve_project(projects, key), iid,
-                    status, json.loads(raw) if raw else None, error, started)
+                    status, json.loads(raw) if raw else None, error, started, dialogue)
     return job is not None
 
 
-def handle_message(db, token, message, update_id, username, projects, users, chats):
+REVIEW_QUEUE = {"pending": "Собираю контекст", "tracker_pending": "Собираю контекст",
+                "git_pending": "Проверяю код"}
+
+
+def queue_entries(db, projects, user, chat, users, chats):
+    rows = db.execute("""SELECT update_id, project, mr_iid, status, started, running, user_id
+        FROM review_jobs WHERE chat_id=? AND status IN ('pending','tracker_pending','git_pending')
+        ORDER BY update_id""", (chat,))
+    return [
+        {"id": job, "project": project, "mr": iid, "stage": REVIEW_QUEUE[status] if running else "В очереди",
+         "running": bool(running), "code_running": bool(running and status == "git_pending"
+                                                        and isinstance(projects[project].reviewer, AgentReviewer)),
+         "elapsed": chartime(started), "mine": owner == user}
+        for job, key, iid, status, started, running, owner in rows
+        if permits(resolved := resolve_project(projects, key), user, chat, users, chats)
+        for project in (resolved.key,)
+    ]
+
+
+def queue_target(target, entries):
+    iid = re.fullmatch(r"!?([1-9][0-9]*)", target)
+    if target.startswith("!"):
+        return [entry for entry in entries if iid and entry["mr"] == iid[1]]
+    if iid:
+        return [entry for entry in entries if str(entry["id"]) == target or entry["mr"] == iid[1]]
+    host = extract_host(target)
+    mr = parse_mr(target, host)
+    return [entry for entry in entries if mr and entry["project"] == f"{host}/{mr[0]}" and entry["mr"] == mr[1]]
+
+
+def start_dialogue_review(db, update_id, chat, user, target, projects, users, chats, limits,
+                          *, rerun=False, status_only=False):
+    number = re.fullmatch(r"!?([1-9][0-9]*)", target)
+    if number:
+        allowed = [p for p in projects.values() if permits(p, user, chat, users, chats)]
+        if len(allowed) != 1:
+            return "Укажите ссылку на MR. По одному номеру проект не определить.", []
+        project, iid = allowed[0], number[1]
+    else:
+        host = extract_host(target)
+        mr = parse_mr(target, host)
+        if not mr:
+            return "Нужна ссылка на MR или его номер.", []
+        project, iid = projects.get(f"{host}/{mr[0]}"), mr[1]
+        if not permits(project, user, chat, users, chats):
+            return "Проект не разрешён для этого чата.", []
+    legacy = project.path if resolve_project(projects, project.path) is project else None
+    if db.execute("SELECT 1 FROM review_jobs WHERE update_id=?", (update_id,)).fetchone():
+        return f"MR !{iid} · В очереди", []
+    active = db.execute("""SELECT status, started FROM review_jobs WHERE project IN (?, ?) AND mr_iid=?
+        AND status IN ('pending','tracker_pending','git_pending','publish_pending') LIMIT 1""",
+                        (project.key, legacy, iid)).fetchone()
+    if active:
+        if status_only and active[1] is not None:
+            status, started = active
+            stage = REVIEW_QUEUE.get(status, "Публикую замечания")
+            return f"MR !{iid} · {stage} ({chartime(started)})", []
+        return f"MR !{iid} · Уже в очереди или обрабатывается.", []
+    if not rerun:
+        for job, old_chat, status, raw in db.execute("""SELECT j.update_id,j.chat_id,j.status,r.snapshot
+            FROM review_jobs j JOIN gitlab_results r USING(update_id)
+            WHERE j.project IN (?, ?) AND j.mr_iid=?
+            AND j.status IN ('awaiting_publish','publish_failed','published','analysis_only','review_control')
+            ORDER BY j.update_id DESC LIMIT 1""", (project.key, legacy, iid)).fetchall():
+            snapshot = json.loads(raw)
+            if not project.gitlab.is_current(project.path, snapshot):
+                break
+            if status == "review_control":
+                return f"MR !{iid} · Результат контрольного ревью уже сохранён.", []
+            confirmed = db.execute("SELECT COUNT(*) FROM publications WHERE update_id=?", (job,)).fetchone()[0]
+            buttons = []
+            if (not status_only and old_chat == chat and project.gitlab.write_token
+                    and status in {"awaiting_publish", "publish_failed"}):
+                label = "Опубликовать в MR" if status == "awaiting_publish" else "Повторить публикацию"
+                buttons.append([{"text": label, "callback_data": f"publish:{job}"}])
+            return f"MR !{iid} · {review_summary(snapshot, status, confirmed)}", buttons
+    if status_only:
+        return f"MR !{iid} · Для текущей версии diff результата ревью нет.", []
+    queued = enqueue(db, update_id, chat, user, project.key, iid, legacy_project=legacy,
+                     user_limit=limits["user_jobs"], total_limit=limits["total_jobs"])
+    if queued == "ready":
+        return "", []
+    if queued == "waiting":
+        return f"MR !{iid} · Поставил в очередь.", []
+    return f"MR !{iid} · Уже обрабатывается или достигнут лимит очереди.", []
+
+
+def dialogue_action(db, update_id, chat, user, decision, dialogue, projects, users, chats):
+    action, target = decision["action"], decision["target"].strip()
+    if action == "reply":
+        return decision["text"].strip()[:3000] or "Что нужно сделать?", []
+    if action in {"review", "rerun_review", "review_status"}:
+        return start_dialogue_review(db, update_id, chat, user, target, projects, users, chats, dialogue.limits,
+                                     rerun=action == "rerun_review", status_only=action == "review_status")
+    entries = queue_entries(db, projects, user, chat, users, chats)
+    if action == "status":
+        lines = [f"!{e['mr']} · {e['stage']} · {e['elapsed']} · задание {e['id']}" for e in entries[:20]]
+        if len(entries) > 20:
+            lines.append(f"И ещё {len(entries) - 20}.")
+        return "\n".join(lines) or "Очередь этого чата пуста.", []
+    admin = user in dialogue.admins
+    if action != "cancel_waiting" and not admin:
+        return "Для этого действия нужны права администратора бота.", []
+    if action == "stop_current":
+        entries = [entry for entry in entries if entry["code_running"]]
+        if target:
+            entries = queue_target(target, entries)
+    else:
+        entries = [entry for entry in entries if not entry["running"] and (admin or entry["mine"])]
+        if action == "cancel_waiting":
+            entries = queue_target(target, entries)
+            if len(entries) > 1:
+                return "Уточните проект или ID задания.", []
+    if not entries:
+        return "Подходящих заданий в очереди этого чата нет.", []
+    targets = [[entry["id"], action] for entry in entries]
+    with db:
+        db.execute("INSERT OR REPLACE INTO queue_confirmations VALUES (?, ?, ?, ?, ?)",
+                   (update_id, chat, user, time.time() + dialogue.limits["confirmation_seconds"], json.dumps(targets)))
+    prompt = (f"Отменить ожидающие задания этого чата ({len(targets)})?" if action == "clear_queue"
+              else f"Отменить ревью MR !{entries[0]['mr']}?")
+    return prompt, [[{"text": "Подтвердить", "callback_data": f"cancel:{update_id}"}]]
+
+
+def confirm_queue_action(db, confirmation, chat, user, dialogue, projects, users, chats):
+    if user not in users or (chat != user and chat not in chats):
+        return "Действие недоступно."
+    with db:
+        row = db.execute("""DELETE FROM queue_confirmations WHERE id=? AND chat=? AND user=?
+            AND expires>=? RETURNING targets""", (confirmation, chat, user, time.time())).fetchone()
+        if not row:
+            return "Подтверждение устарело или уже обработано."
+        entries = {entry["id"]: entry for entry in queue_entries(db, projects, user, chat, users, chats)}
+        cancelled = 0
+        for job, action in json.loads(row[0]):
+            running = action == "stop_current"
+            entry = entries.get(job)
+            if not entry or entry["running"] != running:
+                continue
+            admin = user in dialogue.admins
+            if action in {"clear_queue", "stop_current"} and not admin:
+                continue
+            if (running and not entry["code_running"]) or (not running and not (admin or entry["mine"])):
+                continue
+            cancelled += db.execute("UPDATE review_jobs SET status='cancelled', notice=0 WHERE update_id=?",
+                                    (job,)).rowcount
+    return f"Отменено заданий: {cancelled}." if cancelled else "Эти задания уже сменили статус."
+
+
+def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, projects, users, chats, username):
+    now = time.time()
+    topic = message.get("message_thread_id") or 0
+    links = {"reply_parameters": {"message_id": message["message_id"]}}
+    stored = db.execute("SELECT 1 FROM dialogue_turns WHERE update_id=?", (update_id,)).fetchone()
+    if stored:
+        return
+    limits = dialogue.limits
+    last_minute = db.execute("SELECT COUNT(*) FROM dialogue_turns WHERE user=? AND created>=?",
+                             (user, now - 60)).fetchone()[0]
+    if last_minute >= limits["requests_per_minute"]:
+        notify(token, chat, voiced("Слишком много обращений. Попробуйте через минуту.", category="rate"), **links)
+        return
+    history = db.execute("""SELECT message, answer FROM dialogue_turns WHERE chat=? AND topic=? AND user=?
+        AND created>=? ORDER BY update_id DESC LIMIT ?""",
+                         (chat, topic, user, now - limits["history_seconds"], limits["history_messages"])).fetchall()
+    reply = message.get("reply_to_message", {})
+    if not reply.get("from", {}).get("is_bot") or reply["from"].get("username", "").lower() != username:
+        reply = {}
+    reply_text = reply.get("text") or reply.get("caption") or ""
+    reply_links = [button["url"] for row in reply.get("reply_markup", {}).get("inline_keyboard", [])
+                   for button in row if button.get("url") and mr_links(button["url"])]
+    if reply_links:
+        reply_text = "\n".join([*reply_links, reply_text])
+    context = {"message": text[:limits["context_chars"] // 3],
+               "reply": reply_text[:limits["context_chars"] // 3],
+               "history": []}
+    for turn in history:
+        candidate = [turn, *context["history"]]
+        if len(json.dumps({**context, "history": candidate}, ensure_ascii=False)) > limits["context_chars"]:
+            break
+        context["history"] = candidate
+    try:
+        decision = dialogue.decide(context)
+        action = decision["action"]
+        category = {"review": "review", "rerun_review": "review", "review_status": "status",
+                    "status": "status", "reply": "format"}.get(action, "cancellation")
+        links_in_message = mr_links(text) if action in {"review", "rerun_review", "review_status"} else []
+        if len(links_in_message) > 1:
+            answer, buttons = "Отправьте одну ссылку на MR.", []
+            category = "missing"
+        else:
+            if links_in_message:
+                decision = {**decision, "target": links_in_message[0]}
+            answer, buttons = dialogue_action(db, update_id, chat, user, decision, dialogue, projects, users, chats)
+    except HTTPError as exc:
+        logger.warning("Dialogue request failed: HTTP %s", exc.code)
+        answer, buttons = voiced(f"Сервис вернул HTTP {exc.code}.", category=failure_voice(exc)), []
+    except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError, AttributeError, sqlite3.Error) as exc:
+        logger.warning("Dialogue request failed: %s", type(exc).__name__)
+        answer, buttons = voiced("Не удалось обработать обращение. Попробуйте ещё раз.",
+                                category=failure_voice(exc)), []
+    else:
+        if decision["action"] != "reply":
+            if answer:
+                answer = voiced(answer, dialogue, category=category, context=context)
+        elif not decision["text"].strip():
+            answer = voiced(answer, category="format")
+    with db:
+        db.execute("INSERT INTO dialogue_turns VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   (update_id, chat, topic, user, now, context["message"], answer))
+        db.execute("UPDATE dialogue_turns SET message='', answer='' WHERE created<? AND message!=''",
+                   (now - limits["history_seconds"],))
+        db.execute("DELETE FROM queue_confirmations WHERE expires<?", (now,))
+    if buttons:
+        links["reply_markup"] = {"inline_keyboard": buttons}
+    if answer:
+        notify(token, chat, answer, **links)
+
+
+def handle_message(db, token, message, update_id, username, projects, users, chats, dialogue=None):
     chat = message["chat"]
     chat_id = chat["id"]
     user_id = message.get("from", {}).get("id")
@@ -563,37 +901,50 @@ def handle_message(db, token, message, update_id, username, projects, users, cha
         if chat_id not in chats:
             logger.info("Telegram review request ignored: chat %s is not allowed", chat_id)
             return
-        if mentioned or replied:
-            candidates = [url.rstrip(".,;:!?)]}") for url in re.findall(r'https://[^\s<>"\']+', text)]
-            links = list(dict.fromkeys(url for url in candidates if parse_mr(url, extract_host(url))))
+        if dialogue is None and (mentioned or replied):
+            links = mr_links(text)
             if len(links) > 1:
-                notify(token, chat_id, "Отправьте одну ссылку на MR.",
+                notify(token, chat_id, voiced("Отправьте одну ссылку на MR.", category="missing"),
                        reply_parameters={"message_id": message["message_id"]})
                 return
             if links:
                 link = links[0]
+    if dialogue:
+        handle_dialogue(db, token, chat_id, user_id, message, update_id, text, dialogue, projects, users, chats, username)
+        return
     host = extract_host(link)
     mr = parse_mr(link, host)
     project = projects.get(f"{host}/{mr[0]}") if mr else None
     if not mr:
-        reply = "Для ревью отправьте ссылку на MR."
+        reply = voiced("Для ревью отправьте ссылку на MR.", category="missing")
     elif not permits(project, user_id, chat_id, users, chats):
-        reply = "Проект не разрешён для этого чата."
-    elif enqueue(db, update_id, chat_id, user_id, project.key, mr[1]):
-        logger.info("job=%s project=%s mr=%s queued", update_id, project.key, mr[1])
-        reply = f"MR !{mr[1]} · В очереди"
+        reply = voiced("Проект не разрешён для этого чата.", category="access")
     else:
-        return
+        legacy_project = project.path if resolve_project(projects, project.path) is project else None
+        queued = enqueue(db, update_id, chat_id, user_id, project.key, mr[1], legacy_project=legacy_project)
+        if queued:
+            logger.info("job=%s project=%s mr=%s queued", update_id, project.key, mr[1])
+            if queued == "ready":
+                return
+            reply = voiced(f"MR !{mr[1]} · Поставил в очередь.", category="pending")
+        elif db.execute("SELECT 1 FROM review_jobs WHERE update_id=?", (update_id,)).fetchone():
+            return
+        else:
+            reply = voiced(f"MR !{mr[1]} · Уже в очереди или обрабатывается.", category="duplicate")
     notify(token, chat_id, reply, reply_parameters={"message_id": message["message_id"]})
 
 
 CALLBACK = re.compile(r"(task|code|publish):([0-9]{1,18})(?::([0-9]{1,6}))?")
 
 
-def handle_callback(db, token, query, projects, users, chats):
+def handle_callback(db, token, query, projects, users, chats, dialogue=None):
     answer = "Действие уже обработано или недоступно."
     match = CALLBACK.fullmatch(query.get("data") or "")
-    if match:
+    cancellation = re.fullmatch(r"cancel:([0-9]{1,18})", query.get("data") or "")
+    if cancellation and dialogue:
+        answer = confirm_queue_action(db, int(cancellation[1]), query.get("message", {}).get("chat", {}).get("id"),
+                                      query["from"]["id"], dialogue, projects, users, chats)
+    elif match:
         action, job_id, index = match.groups()
         row = db.execute("""SELECT j.chat_id, j.project, j.status, r.snapshot FROM review_jobs j
             JOIN gitlab_results r USING(update_id) WHERE j.update_id=?""", (job_id,)).fetchone()
@@ -623,12 +974,17 @@ def handle_callback(db, token, query, projects, users, chats):
                                        (json.dumps(snapshot, ensure_ascii=False), job_id))
                             answer = "Действие добавлено в очередь."
     try:
-        telegram(token, "answerCallbackQuery", callback_query_id=query["id"], text=answer)
+        completed = answer.startswith(("Действие добавлено", "Отменено заданий"))
+        response = voiced(answer, dialogue if completed else None,
+                          category="result" if completed else "callback_error")
+        intro, _, facts = response.partition("\n\n")
+        response = f"{intro[:198 - len(facts)]}\n\n{facts}"
+        telegram(token, "answerCallbackQuery", callback_query_id=query["id"], text=response)
     except (OSError, RuntimeError):
         logger.warning("Telegram callback acknowledgement failed")
 
 
-def poll_once(db_path, token, projects, users, chats, offset, username):
+def poll_once(db_path, token, projects, users, chats, offset, username, dialogue=None):
     if username is None:
         username = telegram(token, "getMe")["username"].lower()
     updates = telegram(token, "getUpdates", offset=offset, timeout=30,
@@ -636,19 +992,19 @@ def poll_once(db_path, token, projects, users, chats, offset, username):
     with closing(open_queue(db_path)) as db:
         for update in updates:
             if "message" in update:
-                handle_message(db, token, update["message"], update["update_id"], username, projects, users, chats)
+                handle_message(db, token, update["message"], update["update_id"], username, projects, users, chats, dialogue)
             elif "callback_query" in update:
-                handle_callback(db, token, update["callback_query"], projects, users, chats)
+                handle_callback(db, token, update["callback_query"], projects, users, chats, dialogue)
             offset = update["update_id"] + 1
     return offset, username
 
 
-async def poll(db_path, token, projects, users, chats):
+async def poll(db_path, token, projects, users, chats, dialogue=None):
     offset, username = 0, None
     heartbeat_at = float("-inf")
     while True:
         try:
-            offset, username = await asyncio.to_thread(poll_once, db_path, token, projects, users, chats, offset, username)
+            offset, username = await asyncio.to_thread(poll_once, db_path, token, projects, users, chats, offset, username, dialogue)
         except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as exc:
             logger.warning("Telegram poll: %s", error_message(exc))
             await asyncio.sleep(5)
@@ -659,14 +1015,14 @@ async def poll(db_path, token, projects, users, chats):
                 heartbeat_at = now + 60
 
 
-def open_work_once(db_path, projects, token, users, chats):
+def open_work_once(db_path, projects, token, users, chats, dialogue=None):
     with closing(open_queue(db_path)) as db:
-        return work_once(db, projects, token, users, chats)
+        return work_once(db, projects, token, users, chats, dialogue)
 
 
-async def worker(db_path, projects, token, users, chats):
+async def worker(db_path, projects, token, users, chats, dialogue=None):
     while True:
-        if not await asyncio.to_thread(open_work_once, db_path, projects, token, users, chats):
+        if not await asyncio.to_thread(open_work_once, db_path, projects, token, users, chats, dialogue):
             await asyncio.sleep(2)
 
 
@@ -690,13 +1046,14 @@ async def main():
     projects = configure_projects(Path(db_path).parent / "git", config)
     for repository in {project.repositories for project in projects.values()}:
         repository.cleanup_stale()
-    with closing(open_queue(db_path)):
-        pass
+    dialogue = configure_dialogue(config)
+    with closing(open_queue(db_path)) as db, db:
+        db.execute("UPDATE review_jobs SET running=0 WHERE running=1")
     logger.info("Bot started: config=%s projects=%d allowed_users=%d allowed_chats=%d",
                 "toml" if config else "env", len(projects), len(users), len(chats))
     async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(poll(db_path, token, projects, users, chats))
-        tasks.create_task(worker(db_path, projects, token, users, chats))
+        tasks.create_task(poll(db_path, token, projects, users, chats, dialogue))
+        tasks.create_task(worker(db_path, projects, token, users, chats, dialogue))
 
 
 if __name__ == "__main__":

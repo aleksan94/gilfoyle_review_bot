@@ -19,6 +19,10 @@ org_id = "123456"
 url = "https://opencode.ai/zen/go/v1/chat/completions"
 model = "deepseek-v4.1-flash"
 token_file = "/run/secrets/review_api_token"
+# prompt_file = "/etc/review-bot/review-prompt.txt"
+# timeout = 900
+# ai_timeout = 180
+# retries = 1
 
 [[projects]]
 gitlab = "company"
@@ -34,3 +38,21 @@ gitlab = "company"
 path = "group/other-project"
 review = "opencode"
 publication = "disabled"
+
+# Для диалога заполните секцию и подключите compose.dialog.yaml.
+# [dialog]
+# url = "https://example.com/v1/chat/completions"
+# model = "your-dialog-model"
+# token_file = "/run/secrets/dialog_token"
+# admin_ids = [123456789]
+# history_messages = 12
+# history_seconds = 1800
+# context_chars = 12000
+# requests_per_minute = 10
+# user_jobs = 2
+# total_jobs = 10
+# confirmation_seconds = 120
+# timeout = 20
+# retries = 0
+# style_timeout = 4
+# prompt_file = "/etc/review-bot/dialog-prompt.txt"
