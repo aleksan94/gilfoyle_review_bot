@@ -14,10 +14,12 @@ host = "tracker.yandex.ru"
 token_file = "/run/secrets/tracker_token"
 org_id = "123456"
 # cloud_org = true
+# include_images = true
 
 [review.opencode]
 url = "https://opencode.ai/zen/go/v1/chat/completions"
 model = "deepseek-v4.1-flash"
+# image_model = "deepseek-v4-flash-vision-exp"
 token_file = "/run/secrets/review_api_token"
 # prompt_file = "/etc/review-bot/review-prompt.txt"
 # timeout = 900

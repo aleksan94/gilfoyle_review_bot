@@ -169,7 +169,11 @@ def configure_tracker():
     token = Path(token_file).read_text().strip()
     if not token:
         raise SystemExit("Tracker token is empty")
-    return Tracker(token, org_id or cloud_org_id, cloud_org=bool(cloud_org_id))
+    include_images = os.getenv("TRACKER_INCLUDE_IMAGES", "true").strip().lower()
+    if include_images not in {"true", "false"}:
+        raise SystemExit("Set TRACKER_INCLUDE_IMAGES to true or false")
+    return Tracker(token, org_id or cloud_org_id, cloud_org=bool(cloud_org_id),
+                   include_images=include_images == "true")
 
 
 def configure_reviewer():
@@ -188,6 +192,7 @@ def configure_reviewer():
         raise SystemExit("Review API token is empty")
     return make_reviewer(endpoint, model, token, os.getenv("REVIEW_ENGINE", "pr-agent"), {
         "prompt_file": os.getenv("REVIEW_PROMPT_FILE"),
+        "image_model": os.getenv("REVIEW_IMAGE_MODEL"),
         **{name: int(os.environ["REVIEW_" + name.upper()]) for name in REVIEW_LIMITS
            if "REVIEW_" + name.upper() in os.environ},
     })
@@ -233,7 +238,8 @@ def make_reviewer(endpoint, model, token, engine, values=None):
         return Reviewer(endpoint, model, token)
     values = values or {}
     limits = {name: setting(values, name, *bounds) for name, bounds in REVIEW_LIMITS.items()}
-    return AgentReviewer(endpoint, model, token, prompt_file=values.get("prompt_file"), **limits)
+    return AgentReviewer(endpoint, model, token, prompt_file=values.get("prompt_file"),
+                         image_model=values.get("image_model"), **limits)
 
 
 def configure_projects(root, config=None):
@@ -266,7 +272,8 @@ def configure_projects(root, config=None):
             repositories[name] = GitRepositoryCache(root, host, token)
         trackers = {
             name: (item.get("host", "tracker.yandex.ru").lower(),
-                   Tracker(secret(item["token_file"]), str(item["org_id"]), item.get("cloud_org", False)))
+                   Tracker(secret(item["token_file"]), str(item["org_id"]), item.get("cloud_org", False),
+                           include_images=item.get("include_images", True)))
             for name, item in config.get("tracker", {}).items()
         }
         reviewers = {
@@ -461,7 +468,8 @@ def task_status(project, snapshot):
 
 def load_context(project, snapshot):
     try:
-        snapshot["task_context"] = project.tracker.context(snapshot["task_key"])
+        describe_image = project.reviewer.describe_image if isinstance(project.reviewer, AgentReviewer) else None
+        snapshot["task_context"] = project.tracker.context(snapshot["task_key"], describe_image=describe_image)
         snapshot.pop("tracker_error", None)
         return "git_pending"
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -491,6 +499,9 @@ def review_summary(snapshot, status, confirmed):
             text += f" Сбоев частей: {coverage['failed_chunks']}."
         if coverage["attachments_unavailable"]:
             text += f" Без содержимого вложений: {len(coverage['attachments_unavailable'])}."
+            reasons = dict.fromkeys(item["reason"] for item in coverage["attachments_unavailable"] if item.get("reason"))
+            if reasons:
+                text += " " + ", ".join(reasons) + "."
         if coverage.get("tracker_unavailable"):
             text += " Трекер недоступен."
         if coverage.get("tracker_truncated"):

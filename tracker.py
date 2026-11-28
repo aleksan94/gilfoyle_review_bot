@@ -1,15 +1,17 @@
 import json
 import re
-from urllib.parse import quote, urlencode
+from time import monotonic
+from urllib.parse import quote, unquote, urlencode
 from urllib.request import Request, build_opener
 
 from gitlab import NoRedirect
 
 
 class Tracker:
-    def __init__(self, token, org_id, cloud_org=False):
+    def __init__(self, token, org_id, cloud_org=False, *, include_images=True):
         org_header = "X-Cloud-Org-ID" if cloud_org else "X-Org-ID"
         self.headers = {"Authorization": f"OAuth {token}", org_header: org_id}
+        self.include_images = include_images
         self.opener = build_opener(NoRedirect())
 
     def get(self, path):
@@ -17,8 +19,8 @@ class Tracker:
         with self.opener.open(request, timeout=30) as response:
             return json.load(response), response.headers.get_all("Link", [])
 
-    def pages(self, path):
-        params = {"perPage": 50}
+    def pages(self, path, **params):
+        params["perPage"] = 50
         cursors = set()
         while True:
             page, links = self.get(f"{path}?{urlencode(params)}")
@@ -34,24 +36,88 @@ class Tracker:
             cursors.add(cursor)
             params["id"] = cursor
 
-    def context(self, key):
+    def context(self, key, *, describe_image=None):
         path = f"/issues/{quote(key, safe='')}"
         issue, _ = self.get(path)
         description = issue.get("description") or ""
         if not isinstance(description, str) or not isinstance(issue["summary"], str):
             raise ValueError("Invalid Tracker issue")
 
-        comments = list(self.pages(path + "/comments"))
+        comments = list(self.pages(path + "/comments", expand="attachments"))
         if any(not isinstance(comment["text"], str) for comment in comments):
             raise ValueError("Invalid Tracker comments")
         attachments, _ = self.get(path + "/attachments")
         if not isinstance(attachments, list):
             raise ValueError("Invalid Tracker attachments")
-        attachments = [{"name": item["name"], "type": item.get("mimetype")} for item in attachments]
+        comment_by_attachment = {
+            str(attachment["id"]): comment
+            for comment in comments for attachment in comment.get("attachments") or []
+        }
+        images, unavailable = [], []
+        image_deadline = monotonic() + 180
+        for attachment in attachments:
+            mime = attachment.get("mimetype")
+            is_image = (mime or "").startswith("image/")
+            if is_image and not self.include_images:
+                continue
+            attachment_id = str(attachment["id"])
+            name = attachment["name"]
+            comment = comment_by_attachment.get(attachment_id)
+            item = {"id": attachment_id, "name": name, "type": mime, "source": "task"}
+            source_text = ""
+            if comment is not None:
+                item.update(source="comment", comment_id=str(comment["id"]))
+                source_text = comment["text"]
+            elif attachment.get("content") and unquote(attachment["content"]) in unquote(description):
+                item["source"] = "description"
+                source_text = description
+            elif re.search(r"!\[" + re.escape(name) + r"\]\(|!\[[^\]]*\]\([^)]*"
+                           + re.escape(name) + r"(?:[\s)\"?])", unquote(description)):
+                item["source"] = "description"
+                source_text = description
+
+            if mime not in {"image/jpeg", "image/png"} or describe_image is None:
+                reason = "Формат не поддерживается" if mime not in {"image/jpeg", "image/png"} else "Модель для изображений недоступна"
+            else:
+                reason = self.read_image(path, item, source_text, describe_image, image_deadline)
+                if reason is None:
+                    images.append(item)
+                    continue
+            unavailable.append({**item, "reason": reason})
         return {
             "key": key,
             "summary": issue["summary"],
             "description": description,
             "comments": comments,
-            "attachments_unavailable": attachments,
+            "images": images,
+            "attachments_unavailable": unavailable,
         }
+
+    def read_image(self, path, item, source_text, describe_image, deadline):
+        budget_exhausted = "Истекло время обработки изображений"
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return budget_exhausted
+        try:
+            data = self.download_image(path, item["id"], item["name"], timeout=min(15, remaining))
+        except (OSError, ValueError):
+            return budget_exhausted if monotonic() >= deadline else "Не удалось скачать изображение или превышен размер"
+
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return budget_exhausted
+        try:
+            item["text"] = describe_image(data, item["type"], source_text, timeout=min(45, remaining))
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return budget_exhausted if monotonic() >= deadline else "Модель не обработала изображение"
+        return None
+
+    def download_image(self, issue_path, attachment_id, name, *, timeout=15):
+        path = f"{issue_path}/attachments/{quote(attachment_id, safe='')}/{quote(name, safe='')}"
+        request = Request("https://api.tracker.yandex.net/v3" + path, headers=self.headers)
+        limit = 5 * 1024 * 1024
+        with self.opener.open(request, timeout=timeout) as response:
+            data = response.read(limit + 1)
+        if not data or len(data) > limit:
+            raise ValueError("Invalid Tracker image size")
+        return data
