@@ -224,18 +224,23 @@ class Reviewer:
 
     def find_duplicate(self, body, position, candidates):
         prompt = Path(__file__).with_name("prompts").joinpath("publication.txt").read_text(encoding="utf-8")
-        choice = self.complete([
+        messages = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps({
                 "finding": {"body": body, "position": position}, "discussions": candidates,
             }, ensure_ascii=False)},
-        ], allow_tools=False, session_id=uuid4().hex, output_tokens=1024, operation="publication_duplicates")
-        try:
-            discussion_id = json.loads(choice["message"]["content"])
-        except (KeyError, ValueError, TypeError):
-            raise ReviewError("Модель вернула некорректный ответ при проверке дублей.") from None
-        if discussion_id is None or any(discussion_id == item["id"] for item in candidates):
-            return discussion_id
+        ]
+        for _ in range(2):
+            choice = self.complete(
+                messages, allow_tools=False, session_id=uuid4().hex,
+                output_tokens=1024, operation="publication_duplicates",
+            )
+            try:
+                discussion_id = json.loads(choice["message"]["content"])
+            except (KeyError, ValueError, TypeError):
+                raise ReviewError("Модель вернула некорректный ответ при проверке дублей.") from None
+            if discussion_id is None or any(discussion_id == item["id"] for item in candidates):
+                return discussion_id
         raise ReviewError("Модель вернула неизвестный ID обсуждения при проверке дублей.")
 
     def review(self, checkout, snapshot, project, diff):
