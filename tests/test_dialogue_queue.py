@@ -53,11 +53,28 @@ class DialogueQueueTest(unittest.TestCase):
 
     def test_queue_limits_allow_new_work_after_cancellation(self):
         self.assertTrue(bot.enqueue(self.db, 1, -10, 1, self.key, "7", user_limit=1))
-        self.assertFalse(bot.enqueue(self.db, 2, -10, 1, self.key, "8", user_limit=1))
-        self.assertFalse(bot.enqueue(self.db, 3, -10, 2, self.key, "8", total_limit=1))
+        self.assertEqual(bot.enqueue(self.db, 2, -10, 1, self.key, "8", user_limit=1), "user_limit")
+        self.assertEqual(bot.enqueue(self.db, 3, -10, 2, self.key, "8", total_limit=1), "total_limit")
+        self.assertEqual(bot.enqueue(self.db, 5, -10, 1, self.key, "7", user_limit=1), "duplicate")
         self.assertTrue(self.request(1, "cancel_waiting", "!7")[1])
         self.assertEqual(self.confirm(1), "Отменено заданий: 1.")
         self.assertTrue(bot.enqueue(self.db, 4, -10, 1, self.key, "8", user_limit=1))
+
+    def test_third_review_reports_personal_limit_without_generated_intro(self):
+        self.project.path = "group/project"
+        self.dialogue.limits.update(history_messages=12, history_seconds=1800, context_chars=12000,
+                                    requests_per_minute=10, user_jobs=2, total_jobs=10)
+        self.dialogue.decide = Mock(return_value={"action": "review", "target": "!524", "text": ""})
+        self.dialogue.style = Mock()
+        bot.enqueue(self.db, 1, -10, 1, self.key, "522")
+        bot.enqueue(self.db, 2, -11, 1, self.key, "523")
+        with patch.object(bot, "notify") as notify:
+            bot.handle_dialogue(self.db, "token", -10, 1, {"message_id": 3}, 3, "Запусти !524",
+                                self.dialogue, self.projects, self.users, self.chats, "review_bot")
+        notify.assert_called_once()
+        self.assertIn("MR !524 · Достигнут ваш лимит одновременных ревью (2).", notify.call_args.args[2])
+        self.dialogue.style.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_jobs").fetchone()[0], 2)
 
     def test_completed_review_reused_without_enqueue(self):
         self.project.path = "group/project"

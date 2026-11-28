@@ -363,7 +363,18 @@ def enqueue(db, update_id, chat_id, user_id, project, iid, *, legacy_project=Non
                             (update_id, chat_id, user_id, project, iid, project, legacy_project, iid,
                              user_id, user_limit, total_limit))
         if result.rowcount != 1:
-            return None
+            replay, duplicate, user_full = db.execute("""SELECT
+                EXISTS(SELECT 1 FROM review_jobs WHERE update_id=?),
+                EXISTS(SELECT 1 FROM review_jobs WHERE project IN (?, ?) AND mr_iid=?
+                    AND status IN ('pending','tracker_pending','git_pending','publish_pending')),
+                (SELECT COUNT(*) FROM review_jobs WHERE user_id=?
+                    AND status IN ('pending','tracker_pending','git_pending')) >= ?""",
+                (update_id, project, legacy_project, iid, user_id, user_limit)).fetchone()
+            if replay:
+                return "replay"
+            if duplicate:
+                return "duplicate"
+            return "user_limit" if user_full else "total_limit"
         waiting = db.execute("""SELECT 1 FROM review_jobs WHERE update_id != ?
             AND (running=1 OR status IN ('pending','tracker_pending','git_pending','publish_pending'))
             LIMIT 1""", (update_id,)).fetchone()
@@ -802,6 +813,10 @@ def queue_target(target, entries):
     return [entry for entry in entries if mr and entry["project"] == f"{host}/{mr[0]}" and entry["mr"] == mr[1]]
 
 
+USER_QUEUE_LIMIT = "Достигнут ваш лимит одновременных ревью"
+TOTAL_QUEUE_LIMIT = "Общая очередь ревью заполнена"
+
+
 def start_dialogue_review(db, update_id, chat, user, target, projects, users, chats, limits,
                           *, rerun=False, status_only=False):
     number = re.fullmatch(r"!?([1-9][0-9]*)", target)
@@ -865,7 +880,15 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
         return "", []
     if queued == "waiting":
         return f"MR !{iid} · Поставил в очередь.", []
-    return f"MR !{iid} · Уже обрабатывается или достигнут лимит очереди.", []
+    if queued == "user_limit":
+        return (f"MR !{iid} · {USER_QUEUE_LIMIT} ({limits['user_jobs']}). "
+                "В лимит входят задания в работе и в очереди. "
+                "Отправьте MR снова, когда освободится место.", [])
+    if queued == "total_limit":
+        return f"MR !{iid} · {TOTAL_QUEUE_LIMIT}. Попробуйте позже.", []
+    if queued == "replay":
+        return f"MR !{iid} · В очереди", []
+    return f"MR !{iid} · Уже в очереди или обрабатывается.", []
 
 
 def dialogue_action(db, update_id, chat, user, decision, dialogue, projects, users, chats):
@@ -984,7 +1007,7 @@ def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, p
                                 category=failure_voice(exc)), []
     else:
         if decision["action"] != "reply":
-            if answer:
+            if answer and not any(reason in answer for reason in (USER_QUEUE_LIMIT, TOTAL_QUEUE_LIMIT)):
                 answer = voiced(answer, dialogue, category=category, context=context)
         elif not decision["text"].strip():
             answer = voiced(answer, category="format")
@@ -1043,12 +1066,12 @@ def handle_message(db, token, message, update_id, username, projects, users, cha
     else:
         legacy_project = project.path if resolve_project(projects, project.path) is project else None
         queued = enqueue(db, update_id, chat_id, user_id, project.key, mr[1], legacy_project=legacy_project)
-        if queued:
+        if queued in {"ready", "waiting"}:
             logger.info("job=%s project=%s mr=%s queued", update_id, project.key, mr[1])
             if queued == "ready":
                 return
             reply = voiced(f"MR !{mr[1]} · Поставил в очередь.", category="pending")
-        elif db.execute("SELECT 1 FROM review_jobs WHERE update_id=?", (update_id,)).fetchone():
+        elif queued == "replay":
             return
         else:
             reply = voiced(f"MR !{mr[1]} · Уже в очереди или обрабатывается.", category="duplicate")

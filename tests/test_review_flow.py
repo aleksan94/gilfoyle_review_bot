@@ -263,7 +263,7 @@ class FlowTests(unittest.TestCase):
             db_path = Path(directory) / "test.sqlite"
             with closing(open_queue(db_path)) as db:
                 self.assertTrue(enqueue(db, 21, -10, 17, next(iter(projects)), "7"))
-                self.assertFalse(enqueue(db, 21, -10, 17, next(iter(projects)), "7"))
+                self.assertEqual(enqueue(db, 21, -10, 17, next(iter(projects)), "7"), "replay")
                 save(db, 21, "awaiting_publish", saved)
                 handle_callback(db, "token", query, projects, {18}, {-10})
                 self.assertEqual(db.execute("SELECT status FROM review_jobs").fetchone(), ("awaiting_publish",))
