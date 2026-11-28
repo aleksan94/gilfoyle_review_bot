@@ -11,7 +11,7 @@ class DialogueQueueTest(unittest.TestCase):
         self.db = self.enterContext(closing(bot.open_queue(":memory:")))
         self.key = "git.example/group/project"
         self.project = SimpleNamespace(key=self.key, chats=None, reviewer=Mock(spec=bot.AgentReviewer),
-                                       tracker_host="tracker.yandex.ru")
+                                       tracker_host="tracker.yandex.ru", publication="disabled")
         self.projects = {self.key: self.project}
         self.dialogue = SimpleNamespace(admins={2}, limits={"confirmation_seconds": 120})
         self.users = {1, 2, 3}

@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from agent_review import ReviewExportError, validate_review
 from bot import (
     StaleReview, context_prompt, enqueue, handle_callback, load_context, open_queue, permits, publish,
-    review_provenance, review_summary, save, task_status, work_once,
+    review_buttons, review_provenance, review_summary, save, task_status, work_once,
 )
 from gitlab import GitLab, find_task_keys
 from tracker import Tracker, TrackerIssueNotFound
@@ -281,6 +281,36 @@ class FlowTests(unittest.TestCase):
             publish(db, 23, project, saved)
             reviewer.find_duplicate.assert_not_called()
             self.assertEqual(gitlab.posts, 3)
+
+    @patch("bot.telegram", return_value=True)
+    def test_report_download_and_publication_modes(self, telegram):
+        key = "gitlab.example.com/group/project"
+        project = SimpleNamespace(gitlab=FakeGitLab(), path="group/project", publication="manual",
+                                  chats={-10}, tracker_host="tracker.yandex.ru")
+        saved = snapshot()
+        saved["review"] = checked(saved)
+        query = {"id": "example", "data": "report:21", "from": {"id": 17},
+                 "message": {"chat": {"id": -10}, "message_thread_id": 8}}
+        with closing(open_queue(":memory:")) as db:
+            enqueue(db, 21, -10, 17, key, "7")
+            save(db, 21, "awaiting_publish", saved)
+            self.assertEqual(len(review_buttons(project, 21, "awaiting_publish")), 2)
+            project.publication = "auto"
+            self.assertEqual(len(review_buttons(project, 21, "publish_failed")), 1)
+            handle_callback(db, "token", {**query, "data": "publish:21"}, {key: project}, {17}, {-10})
+            self.assertEqual(db.execute("SELECT status FROM review_jobs").fetchone(), ("awaiting_publish",))
+            telegram.reset_mock()
+            handle_callback(db, "token", query, {key: project}, {17}, {-10})
+            call = telegram.call_args_list[0]
+            self.assertEqual(call.args, ("token", "sendDocument"))
+            self.assertEqual(call.kwargs["message_thread_id"], 8)
+            filename, report = call.kwargs["document"]
+            self.assertEqual(filename, "review-mr-7.md")
+            for text in ("Всего замечаний по ревью: 2", "new.py:4", "old.py:4", "  fix"):
+                self.assertIn(text, report)
+            telegram.reset_mock()
+            handle_callback(db, "token", query, {key: project}, {18}, {-10})
+            self.assertEqual([call.args[1] for call in telegram.call_args_list], ["answerCallbackQuery"])
 
     @patch("bot.telegram", return_value=True)
     @patch("bot.notify", return_value=True)

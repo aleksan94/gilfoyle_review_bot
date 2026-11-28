@@ -26,11 +26,23 @@ from tracker import Tracker, TrackerIssueNotFound
 logger = logging.getLogger(__name__)
 
 
-def telegram(token, method, **params):
+def telegram(token, method, *, document=None, **params):
+    if document is None:
+        data = json.dumps(params).encode()
+        content_type = "application/json"
+    else:
+        filename, markdown = document
+        boundary = uuid4().hex
+        parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+                 for name, value in params.items()]
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{filename}"\r\n'
+                     f'Content-Type: text/markdown; charset=utf-8\r\n\r\n{markdown}\r\n--{boundary}--\r\n')
+        data = "".join(parts).encode()
+        content_type = f"multipart/form-data; boundary={boundary}"
     request = Request(
         f"https://api.telegram.org/bot{token}/{method}",
-        data=json.dumps(params).encode(),
-        headers={"Content-Type": "application/json"},
+        data=data,
+        headers={"Content-Type": content_type},
     )
     with urlopen(request, timeout=40) as response:
         payload = json.load(response)
@@ -677,6 +689,42 @@ def review_summary(snapshot, status, confirmed, duplicates=0):
     return text
 
 
+REVIEW_RESULT_STATUSES = {"awaiting_publish", "publish_pending", "publish_failed",
+                          "publish_stale", "published", "analysis_only", "review_control"}
+
+
+def review_buttons(project, job_id, status):
+    buttons = [[{"text": "Скачать отчёт (.md)", "callback_data": f"report:{job_id}"}]]
+    if (project and project.publication == "manual" and project.gitlab.write_token
+            and status in {"awaiting_publish", "publish_failed"}):
+        label = "Опубликовать в МР" if status == "awaiting_publish" else "Повторить публикацию"
+        buttons.append([{"text": label, "callback_data": f"publish:{job_id}"}])
+    return buttons
+
+
+def review_markdown(snapshot, status, counts, link, iid, tracker_host):
+    lines = [f"# Ревью МР !{iid}", "", f"[Открыть МР]({link})", ""]
+    result = snapshot["review"]
+    if isinstance(result, str):
+        return "\n".join([*lines, result, ""])
+    lines.extend([review_summary(snapshot, status, *counts) + review_provenance(snapshot, tracker_host), ""])
+    levels = {"minor": "Мелкое", "major": "Существенное",
+              "critical": "Критическое", "unknown": "Серьёзность не указана"}
+    for index, finding in enumerate(result["findings"], 1):
+        position = finding["position"]
+        side = "new" if position.get("new_line") is not None else "old"
+        start = position[f"{side}_line"]
+        end = finding.get("end_line", start)
+        location = f"{position[f'{side}_path']}:{start}" + (f"–{end}" if end != start else "")
+        if side == "old":
+            location += " (старая версия)"
+        lines.extend([f"## {index}. {finding['title']}", "",
+                      f"{levels[finding['severity']]} · `{location}`", "", finding["body"], ""])
+        if finding.get("suggestion") is not None:
+            lines.extend(["Предложение по исправлению", "", "```", finding["suggestion"], "```", ""])
+    return "\n".join(lines)
+
+
 def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, started, dialogue=None):
     buttons = []
     if status in CONTEXT_WAIT:
@@ -688,12 +736,11 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
         text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru")
         if error:
             text += f" {error}"
-        if project and project.gitlab.write_token and status in {"awaiting_publish", "publish_failed"}:
-            label = "Опубликовать в MR" if status == "awaiting_publish" else "Повторить публикацию"
-            buttons = [[{"text": label, "callback_data": f"publish:{job_id}"}]]
+        buttons = review_buttons(project, job_id, status)
     elif status == "review_control":
         text = "Анализ контрольным Python-клиентом завершён. Результат сохранён."
         text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru")
+        buttons = review_buttons(project, job_id, status)
     elif status == "gitlab_loaded":
         text = "Контекст и рабочая копия сохранены. Исполнитель ревью не настроен."
     else:
@@ -759,9 +806,10 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
                     )
                     snapshot["review"] = result
                     snapshot["publication_key"] = uuid4().hex
-                    if project.publication == "disabled" or not project.gitlab.write_token:
+                    if (project.publication == "disabled" or not project.gitlab.write_token
+                            or (project.publication == "auto" and user is None)):
                         next_status = "analysis_only"
-                    elif project.publication == "auto" and user is not None:
+                    elif project.publication == "auto" and result["findings"]:
                         next_status = "publish_pending"
                     else:
                         next_status = "awaiting_publish" if result["findings"] else "published"
@@ -908,14 +956,10 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
             source_check = {"task_source": lambda mr: saved_task_source(project, mr)} if "title" in snapshot else {}
             if not project.gitlab.is_current(project.path, snapshot, **source_check):
                 break
+            buttons = review_buttons(project, job, status) if old_chat == chat else []
             if status == "review_control":
                 return (f"MR !{iid} · Результат контрольного ревью уже сохранён."
-                        + review_provenance(snapshot, project.tracker_host), [])
-            buttons = []
-            if (not status_only and old_chat == chat and project.gitlab.write_token
-                    and status in {"awaiting_publish", "publish_failed"}):
-                label = "Опубликовать в MR" if status == "awaiting_publish" else "Повторить публикацию"
-                buttons.append([{"text": label, "callback_data": f"publish:{job}"}])
+                        + review_provenance(snapshot, project.tracker_host), buttons)
             return (f"MR !{iid} · {review_summary(snapshot, status, *publication_counts(db, job))}"
                     + review_provenance(snapshot, project.tracker_host), buttons)
     if status_only:
@@ -1124,7 +1168,22 @@ def handle_message(db, token, message, update_id, username, projects, users, cha
     notify(token, chat_id, reply, reply_parameters={"message_id": message["message_id"]})
 
 
-CALLBACK = re.compile(r"(code|context_cancel|publish):([0-9]{1,18})")
+CALLBACK = re.compile(r"(code|context_cancel|publish|report):([0-9]{1,18})")
+
+
+def send_review_report(db, token, query, project, job_id, iid, status, snapshot):
+    message = query["message"]
+    params = {"chat_id": message["chat"]["id"]}
+    if message.get("message_thread_id"):
+        params["message_thread_id"] = message["message_thread_id"]
+    try:
+        markdown = review_markdown(snapshot, status, publication_counts(db, job_id),
+                                   project.gitlab.link(project.path, iid), iid, project.tracker_host)
+        telegram(token, "sendDocument", document=(f"review-mr-{iid}.md", markdown), **params)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Review report delivery failed job=%s error=%s", job_id, type(exc).__name__)
+        return "Не удалось отправить отчёт. Попробуйте ещё раз."
+    return "Отчёт отправлен."
 
 
 def handle_callback(db, token, query, projects, users, chats, dialogue=None):
@@ -1147,51 +1206,56 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None):
             user = query["from"]["id"]
             if query.get("message", {}).get("chat", {}).get("id") == chat and permits(project, user, chat, users, chats):
                 snapshot = json.loads(raw)
-                canonical = next(name for name, candidate in projects.items() if candidate is project)
-                legacy = project.path if resolve_project(projects, project.path) is project else None
-                with db:
-                    next_status = None
-                    if status in CONTEXT_WAIT and user == owner:
-                        if action == "context_cancel":
-                            next_status = "cancelled"
-                        elif action == "code":
-                            next_status = "git_pending"
-                            snapshot["confirmed_without_task"] = True
-                            snapshot.pop("tracker_error", None)
-                    elif (action == "publish" and status in {"awaiting_publish", "publish_failed"}
-                          and project.publication != "disabled" and project.gitlab.write_token):
-                        next_status = "publish_pending"
-                    if action in {"code", "context_cancel"} and user == owner:
+                if action == "report":
+                    if status in REVIEW_RESULT_STATUSES and snapshot.get("review"):
+                        answer = send_review_report(db, token, query, project, job_id, iid, status, snapshot)
                         context_answer = True
-                        if status == "cancelled":
-                            answer = "Ревью уже отменено."
-                            clear_context_buttons = (chat, project, iid)
-                        elif status == "git_pending" and snapshot.get("confirmed_without_task"):
-                            answer = ("Ревью без задачи уже выполняется." if running
-                                      else "Ревью без задачи уже в очереди.")
-                            clear_context_buttons = (chat, project, iid)
-                        elif snapshot.get("confirmed_without_task"):
-                            answer = "Решение о проверке без задачи уже принято. Запросите статус ревью."
-                            clear_context_buttons = (chat, project, iid)
-                    if next_status:
-                        updated = db.execute("""UPDATE review_jobs SET status=?, user_id=?, notice=0
-                            WHERE update_id=? AND status=? AND (? != 'code' OR NOT EXISTS (
-                                SELECT 1 FROM review_jobs WHERE project IN (?, ?) AND mr_iid=?
-                                AND status IN ('pending','tracker_pending','git_pending','publish_pending')
-                            ))""", (next_status, user, job_id, status, action, canonical, legacy, iid))
-                        if updated.rowcount:
-                            db.execute("UPDATE gitlab_results SET snapshot=?, error=NULL WHERE update_id=?",
-                                       (json.dumps(snapshot, ensure_ascii=False), job_id))
-                            if next_status == "cancelled":
-                                answer = "Ревью отменено."
-                                clear_context_buttons = (chat, project, iid)
+                else:
+                    canonical = next(name for name, candidate in projects.items() if candidate is project)
+                    legacy = project.path if resolve_project(projects, project.path) is project else None
+                    with db:
+                        next_status = None
+                        if status in CONTEXT_WAIT and user == owner:
+                            if action == "context_cancel":
+                                next_status = "cancelled"
                             elif action == "code":
-                                answer = "Ревью без задачи поставлено в очередь."
+                                next_status = "git_pending"
+                                snapshot["confirmed_without_task"] = True
+                                snapshot.pop("tracker_error", None)
+                        elif (action == "publish" and status in {"awaiting_publish", "publish_failed"}
+                              and project.publication == "manual" and project.gitlab.write_token):
+                            next_status = "publish_pending"
+                        if action in {"code", "context_cancel"} and user == owner:
+                            context_answer = True
+                            if status == "cancelled":
+                                answer = "Ревью уже отменено."
                                 clear_context_buttons = (chat, project, iid)
-                            else:
-                                answer = "Действие добавлено в очередь."
-                        elif action == "code":
-                            answer = "Для этого MR уже обрабатывается запрос. Запросите статус ревью."
+                            elif status == "git_pending" and snapshot.get("confirmed_without_task"):
+                                answer = ("Ревью без задачи уже выполняется." if running
+                                          else "Ревью без задачи уже в очереди.")
+                                clear_context_buttons = (chat, project, iid)
+                            elif snapshot.get("confirmed_without_task"):
+                                answer = "Решение о проверке без задачи уже принято. Запросите статус ревью."
+                                clear_context_buttons = (chat, project, iid)
+                        if next_status:
+                            updated = db.execute("""UPDATE review_jobs SET status=?, user_id=?, notice=0
+                                WHERE update_id=? AND status=? AND (? != 'code' OR NOT EXISTS (
+                                    SELECT 1 FROM review_jobs WHERE project IN (?, ?) AND mr_iid=?
+                                    AND status IN ('pending','tracker_pending','git_pending','publish_pending')
+                                ))""", (next_status, user, job_id, status, action, canonical, legacy, iid))
+                            if updated.rowcount:
+                                db.execute("UPDATE gitlab_results SET snapshot=?, error=NULL WHERE update_id=?",
+                                           (json.dumps(snapshot, ensure_ascii=False), job_id))
+                                if next_status == "cancelled":
+                                    answer = "Ревью отменено."
+                                    clear_context_buttons = (chat, project, iid)
+                                elif action == "code":
+                                    answer = "Ревью без задачи поставлено в очередь."
+                                    clear_context_buttons = (chat, project, iid)
+                                else:
+                                    answer = "Действие добавлено в очередь."
+                            elif action == "code":
+                                answer = "Для этого MR уже обрабатывается запрос. Запросите статус ревью."
     try:
         response = answer
         if not context_answer:
