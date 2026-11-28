@@ -1,11 +1,15 @@
 import base64
 import hashlib
+import logging
 import os
 import re
 import shutil
 import subprocess
 from contextlib import contextmanager
+from time import monotonic
 from urllib.parse import quote
+
+logger = logging.getLogger(__name__)
 
 
 class GitError(RuntimeError):
@@ -33,6 +37,9 @@ class GitRepositoryCache:
                 "--config-env=http.extraHeader=REVIEW_BOT_GIT_AUTH",
                 "-c", "http.followRedirects=false",
             ]
+        operation = args[2] if args[0] == "-C" else args[0]
+        started = monotonic()
+        logger.info("Git operation started: command=%s", operation)
         try:
             result = subprocess.run(
                 [*command, *args], env=env, stdin=subprocess.DEVNULL,
@@ -40,9 +47,14 @@ class GitRepositoryCache:
                 check=True, timeout=180, encoding="utf-8", errors="replace",
             )
         except subprocess.TimeoutExpired:
+            logger.warning("Git operation timed out: command=%s seconds=%.1f", operation, monotonic() - started)
             raise GitError("Истекло время ожидания Git.") from None
-        except (OSError, subprocess.CalledProcessError):
+        except (OSError, subprocess.CalledProcessError) as exc:
+            logger.log(logging.INFO if operation == "cat-file" else logging.WARNING,
+                       "Git operation failed: command=%s seconds=%.1f error_type=%s exit=%s",
+                       operation, monotonic() - started, type(exc).__name__, getattr(exc, "returncode", "-"))
             raise GitError("Команда Git завершилась ошибкой.") from None
+        logger.info("Git operation completed: command=%s seconds=%.1f", operation, monotonic() - started)
         return result.stdout.strip() if strip else result.stdout
 
     def cleanup(self, directory):

@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from dialogue import load_prompt
+from process_logs import model_request
 from review import ReviewError, Reviewer
 
 
@@ -185,10 +186,11 @@ class AgentReviewer:
                 ]},
             ],
         }).encode())
-        with urlopen(request, timeout=timeout) as response:
-            text = json.load(response)["choices"][0]["message"]["content"]
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("Empty image description")
+        with model_request("tracker_image", self.image_model, timeout):
+            with urlopen(request, timeout=timeout) as response:
+                text = json.load(response)["choices"][0]["message"]["content"]
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("Empty image description")
         return text.strip()[:3000]
 
     def review(self, gitlab, snapshot, project, *, cancelled=lambda: False):
@@ -242,30 +244,42 @@ class AgentReviewer:
                         artifact.stat().st_size if task else 0)
             try:
                 child_log = directory / "runner.log"
-                with child_log.open("wb") as stream:
+                progress_path = directory / "progress.log"
+                progress_path.touch()
+                with child_log.open("wb") as stream, progress_path.open(encoding="utf-8") as progress:
                     with subprocess.Popen(
                         # Keep the bot's gitlab.py off sys.path. PR-Agent imports python-gitlab.
                         [sys.executable, "-P", str(Path(__file__).with_name("agent_runner.py")), str(source),
-                         str(metadata), "--pr_url", gitlab.link(project, snapshot["iid"]),
+                         str(metadata), str(progress_path), "--pr_url", gitlab.link(project, snapshot["iid"]),
                          "--json-output", str(output), "review"],
                         env=env, cwd=directory, stdin=subprocess.DEVNULL, stdout=stream,
                         stderr=subprocess.STDOUT,
                     ) as process:
+                        logger.info("PR-Agent started: project=%r mr=%s pid=%d timeout=%ss model_timeout=%ss",
+                                    project, snapshot["iid"], process.pid, self.timeout, self.ai_timeout)
                         deadline = monotonic() + self.timeout
                         try:
                             while process.poll() is None:
+                                for event in progress:
+                                    logger.info("PR-Agent pid=%d %s", process.pid, event.rstrip())
                                 if cancelled():
+                                    logger.info("PR-Agent cancelled: pid=%d", process.pid)
                                     raise ReviewError("Ревью отменено.")
                                 remaining = deadline - monotonic()
                                 if remaining <= 0:
+                                    logger.warning("PR-Agent timed out: pid=%d timeout=%ss", process.pid, self.timeout)
                                     raise ReviewError("Истекло время ожидания PR-Agent.")
                                 try:
                                     process.wait(timeout=min(1, remaining))
                                 except subprocess.TimeoutExpired:
                                     continue
                         finally:
+                            for event in progress:
+                                logger.info("PR-Agent pid=%d %s", process.pid, event.rstrip())
                             if process.poll() is None:
                                 process.kill()
+                    logger.info("PR-Agent exited: pid=%d exit=%d seconds=%.1f",
+                                process.pid, process.returncode, monotonic() - started)
             except OSError:
                 raise ReviewError("Не удалось запустить PR-Agent.") from None
             if process.returncode or not output.is_file() or not metadata.is_file():

@@ -24,6 +24,7 @@ from tracker import Tracker, TrackerIssueNotFound
 
 
 logger = logging.getLogger(__name__)
+HEARTBEAT_SECONDS = 30
 
 
 def telegram(token, method, *, document=None, **params):
@@ -385,14 +386,19 @@ def enqueue(db, update_id, chat_id, user_id, project, iid, *, legacy_project=Non
                     AND status IN ('pending','tracker_pending','git_pending')) >= ?""",
                 (update_id, project, legacy_project, iid, user_id, user_limit)).fetchone()
             if replay:
-                return "replay"
-            if duplicate:
-                return "duplicate"
-            return "user_limit" if user_full else "total_limit"
+                outcome = "replay"
+            elif duplicate:
+                outcome = "duplicate"
+            else:
+                outcome = "user_limit" if user_full else "total_limit"
+            logger.info("Queue enqueue skipped: job=%s project=%r mr=%s reason=%s", update_id, project, iid, outcome)
+            return outcome
         waiting = db.execute("""SELECT 1 FROM review_jobs WHERE update_id != ?
             AND (running=1 OR status IN ('pending','tracker_pending','git_pending','publish_pending'))
             LIMIT 1""", (update_id,)).fetchone()
-        return "waiting" if waiting else "ready"
+    outcome = "waiting" if waiting else "ready"
+    logger.info("Queue enqueued: job=%s project=%r mr=%s state=%s", update_id, project, iid, outcome)
+    return outcome
 
 
 def save(db, job_id, status, snapshot=None, error=None, notice=False):
@@ -404,6 +410,7 @@ def save(db, job_id, status, snapshot=None, error=None, notice=False):
         db.execute("""INSERT INTO gitlab_results (update_id, snapshot, error) VALUES (?, ?, ?)
             ON CONFLICT(update_id) DO UPDATE SET snapshot=excluded.snapshot, error=excluded.error""",
                    (job_id, json.dumps(snapshot, ensure_ascii=False) if snapshot is not None else None, error))
+    logger.info("Queue status saved: job=%s status=%s notice_pending=%s", job_id, status, notice)
 
 
 class StaleReview(RuntimeError):
@@ -477,6 +484,8 @@ def publish(db, job_id, project, snapshot):
     confirmed = dict(db.execute("SELECT finding, discussion_id FROM publications WHERE update_id=?", (job_id,)))
     pending = {f"<!-- review-bot:{snapshot['publication_key']}:{index} -->": index
                for index in range(len(findings)) if index not in confirmed}
+    logger.info("GitLab publication started: job=%s mr=%s findings=%d pending=%d",
+                job_id, snapshot["iid"], len(findings), len(pending))
     if not pending:
         return
 
@@ -484,12 +493,14 @@ def publish(db, job_id, project, snapshot):
         with db:
             db.execute("""INSERT OR IGNORE INTO publications (update_id, finding, discussion_id, duplicate)
                 VALUES (?, ?, ?, ?)""", (job_id, index, discussion_id, duplicate))
+        logger.info("GitLab publication recorded: job=%s finding=%d duplicate=%s", job_id, index + 1, duplicate)
 
     writer_id = project.gitlab.writer_id()
     iid = snapshot["iid"]
     notes = list(publication_notes(project, iid, writer_id))
     recovered = find_publications(notes, pending)
     for marker, index in pending.items():
+        logger.info("GitLab publication processing: job=%s finding=%d/%d", job_id, index + 1, len(findings))
         if marker in recovered:
             record(index, recovered[marker])
             continue
@@ -548,15 +559,21 @@ def load_context(project, snapshot):
     key = snapshot["task_key"]
     for attempt in range(2):
         try:
+            logger.info("Tracker context started: task=%r attempt=%d", key, attempt + 1)
             snapshot["task_context"] = project.tracker.context(key, describe_image=describe_image)
             snapshot["task_url"] = f"https://{project.tracker_host}/{quote(key, safe='')}"
+            logger.info("Tracker context loaded: task=%r", key)
             return "git_pending"
         except TrackerIssueNotFound:
+            logger.warning("Tracker task not found: task=%r", key)
             snapshot["context_reason"] = "not_found"
             break
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             transient = (exc.code in {408, 429, 500, 502, 503, 504} if isinstance(exc, HTTPError)
                          else isinstance(exc, (URLError, TimeoutError, ConnectionError)))
+            logger.warning("Tracker context failed: task=%r attempt=%d error_type=%s http_status=%s retry=%s",
+                           key, attempt + 1, type(exc).__name__,
+                           exc.code if isinstance(exc, HTTPError) else "-", transient and attempt == 0)
             if transient and attempt == 0:
                 time.sleep(2)
                 continue
@@ -726,6 +743,7 @@ def review_markdown(snapshot, status, counts, link, iid, tracker_host):
 
 
 def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, started, dialogue=None):
+    logger.info("Telegram notice started: job=%s mr=%s status=%s", job_id, iid, status)
     buttons = []
     if status in CONTEXT_WAIT:
         text = context_prompt(snapshot)
@@ -755,6 +773,7 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
     if notify(token, chat, message, **params):
         with db:
             db.execute("UPDATE review_jobs SET notice=0 WHERE update_id=? AND status=?", (job_id, status))
+        logger.info("Telegram notice sent: job=%s mr=%s status=%s", job_id, iid, status)
         return True
     return False
 
@@ -779,6 +798,7 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
     try:
         if status == "pending":
             snapshot = project.gitlab.snapshot(project.path, iid)
+            logger.info("GitLab snapshot loaded: job=%s project=%r mr=%s", job_id, key, iid)
             next_status = task_status(project, snapshot)
             legacy = project.path if resolve_project(projects, project.path) is project else None
             if "task_source" in snapshot and refresh_context_request(db, project, legacy, job_id, chat, user, snapshot):
@@ -798,6 +818,7 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
                     project.path, snapshot, task_source=lambda mr: saved_task_source(project, mr)):
                 raise StaleReview("Версия MR или ссылка на задачу изменилась. Запустите ревью заново.")
             with project.repositories.checkout(project.path, iid, snapshot["diff_refs"]) as checkout:
+                logger.info("Git checkout ready: job=%s project=%r mr=%s", job_id, key, iid)
                 if isinstance(project.reviewer, AgentReviewer):
                     result = project.reviewer.review(
                         project.gitlab, snapshot, project.path,
@@ -838,7 +859,8 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
             failed = "gitlab_failed"
         error = error_message(exc)
         save(db, job_id, failed, snapshot, f"{stage}. {error}", notice=True)
-        logger.warning("job=%s status=%s error=%s", job_id, failed, error)
+        logger.warning("job=%s status=%s error_type=%s http_status=%s", job_id, failed, type(exc).__name__,
+                       exc.code if isinstance(exc, HTTPError) else "-")
     finally:
         head = (snapshot or {}).get("diff_refs", {}).get("head_sha")
         logger.info("job=%s project=%s mr=%s head=%s stage=%s seconds=%.1f",
@@ -861,6 +883,7 @@ def work_once(db, projects, token, users, chats, dialogue=None):
             claimed = db.execute("""UPDATE review_jobs SET started=?, running=1
                 WHERE update_id=? AND status=? AND running=0""", (started, job[0], job[5])).rowcount
         if claimed:
+            logger.info("Queue claimed: job=%s project=%r mr=%s stage=%s", job[0], job[3], job[4], job[5])
             try:
                 run_job(db, (*job[:6], started, job[7]), projects, token, users, chats, dialogue,
                         first_stage=job[6] is None)
@@ -1040,6 +1063,7 @@ def confirm_queue_action(db, confirmation, chat, user, dialogue, projects, users
                 continue
             cancelled += db.execute("UPDATE review_jobs SET status='cancelled', notice=0 WHERE update_id=?",
                                     (job,)).rowcount
+            logger.info("Queue cancellation recorded: job=%s action=%s", job, action)
     return f"Отменено заданий: {cancelled}." if cancelled else "Эти задания уже сменили статус."
 
 
@@ -1157,7 +1181,6 @@ def handle_message(db, token, message, update_id, username, projects, users, cha
         legacy_project = project.path if resolve_project(projects, project.path) is project else None
         queued = enqueue(db, update_id, chat_id, user_id, project.key, mr[1], legacy_project=legacy_project)
         if queued in {"ready", "waiting"}:
-            logger.info("job=%s project=%s mr=%s queued", update_id, project.key, mr[1])
             if queued == "ready":
                 return
             reply = voiced(f"MR !{mr[1]} · Поставил в очередь.", category="pending")
@@ -1285,6 +1308,8 @@ def poll_once(db_path, token, projects, users, chats, offset, username, dialogue
         username = telegram(token, "getMe")["username"].lower()
     updates = telegram(token, "getUpdates", offset=offset, timeout=30,
                        allowed_updates=["message", "callback_query"])
+    if updates:
+        logger.info("Telegram updates received: count=%d", len(updates))
     with closing(open_queue(db_path)) as db:
         for update in updates:
             if "message" in update:
@@ -1317,8 +1342,31 @@ def open_work_once(db_path, projects, token, users, chats, dialogue=None):
 
 
 async def worker(db_path, projects, token, users, chats, dialogue=None):
+    logger.info("Queue worker started: idle_poll_seconds=2 heartbeat_seconds=%s", HEARTBEAT_SECONDS)
+    heartbeat_at = float("-inf")
     while True:
-        if not await asyncio.to_thread(open_work_once, db_path, projects, token, users, chats, dialogue):
+        started = time.monotonic()
+        cycle = asyncio.create_task(asyncio.to_thread(open_work_once, db_path, projects, token, users, chats, dialogue))
+        try:
+            while not cycle.done():
+                done, _ = await asyncio.wait({cycle}, timeout=HEARTBEAT_SECONDS)
+                if not done:
+                    logger.info("Queue worker busy: cycle_seconds=%.1f", time.monotonic() - started)
+            worked = cycle.result()
+        except asyncio.CancelledError:
+            cycle.cancel()
+            logger.info("Queue worker shutdown requested")
+            raise
+        except Exception as exc:
+            logger.error("Queue worker stopped: error_type=%s", type(exc).__name__)
+            raise
+        if worked:
+            heartbeat_at = float("-inf")
+        else:
+            now = time.monotonic()
+            if now >= heartbeat_at:
+                logger.info("Queue worker idle: no runnable jobs")
+                heartbeat_at = now + HEARTBEAT_SECONDS
             await asyncio.sleep(2)
 
 
@@ -1344,9 +1392,9 @@ async def main():
         repository.cleanup_stale()
     dialogue = configure_dialogue(config)
     with closing(open_queue(db_path)) as db, db:
-        db.execute("UPDATE review_jobs SET running=0 WHERE running=1")
-    logger.info("Bot started: config=%s projects=%d allowed_users=%d allowed_chats=%d",
-                "toml" if config else "env", len(projects), len(users), len(chats))
+        recovered = db.execute("UPDATE review_jobs SET running=0 WHERE running=1").rowcount
+    logger.info("Bot started: config=%s projects=%d allowed_users=%d allowed_chats=%d recovered_jobs=%d dialogue=%s",
+                "toml" if config else "env", len(projects), len(users), len(chats), recovered, dialogue is not None)
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(poll(db_path, token, projects, users, chats, dialogue))
         tasks.create_task(worker(db_path, projects, token, users, chats, dialogue))
@@ -1354,7 +1402,7 @@ async def main():
 
 if __name__ == "__main__":
     handler = logging.StreamHandler()
-    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ")
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ")
     formatter.converter = time.gmtime
     handler.setFormatter(formatter)
     logging.basicConfig(level=logging.INFO, handlers=[handler])

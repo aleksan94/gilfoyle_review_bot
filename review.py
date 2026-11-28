@@ -9,6 +9,7 @@ from urllib.request import Request, build_opener
 from uuid import uuid4
 
 from gitlab import NoRedirect
+from process_logs import model_request
 
 
 MAX_FILE_BYTES = 512_000
@@ -186,7 +187,7 @@ class Reviewer:
         self.token = token
         self.opener = build_opener(NoRedirect())
 
-    def complete(self, messages, allow_tools, session_id, output_tokens):
+    def complete(self, messages, allow_tools, session_id, output_tokens, *, operation="python_review"):
         payload = {"model": self.model, "messages": messages, "max_completion_tokens": output_tokens}
         if allow_tools:
             payload.update(tools=TOOLS, parallel_tool_calls=False)
@@ -202,10 +203,11 @@ class Reviewer:
             data=json.dumps(payload, ensure_ascii=False).encode(),
             headers=headers,
         )
+        timeout = MODEL_TIMEOUT if allow_tools else FINAL_MODEL_TIMEOUT
         try:
-            timeout = MODEL_TIMEOUT if allow_tools else FINAL_MODEL_TIMEOUT
-            with self.opener.open(request, timeout=timeout) as response:
-                choice = json.load(response)["choices"][0]
+            with model_request(operation, self.model, timeout):
+                with self.opener.open(request, timeout=timeout) as response:
+                    choice = json.load(response)["choices"][0]
             return choice
         except HTTPError as exc:
             raise ReviewError(f"API модели вернул HTTP {exc.code}.") from None
@@ -227,7 +229,7 @@ class Reviewer:
             {"role": "user", "content": json.dumps({
                 "finding": {"body": body, "position": position}, "discussions": candidates,
             }, ensure_ascii=False)},
-        ], allow_tools=False, session_id=uuid4().hex, output_tokens=1024)
+        ], allow_tools=False, session_id=uuid4().hex, output_tokens=1024, operation="publication_duplicates")
         try:
             discussion_id = json.loads(choice["message"]["content"])
         except (KeyError, ValueError, TypeError):
@@ -307,6 +309,7 @@ class Reviewer:
                 messages.append(assistant)
                 for call in calls:
                     if calls_used < MAX_TOOL_CALLS:
+                        logger.info("Review reading repository evidence: tool_call=%d", calls_used + 1)
                         output = json.dumps(files.run(call["function"]), ensure_ascii=False)
                         if len(output.encode()) > 24_000:
                             output = json.dumps({"error": "Результат слишком большой. Сузьте запрос."}, ensure_ascii=False)

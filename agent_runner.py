@@ -1,10 +1,13 @@
 """Entry point for the isolated PR-Agent 0.50.0 CLI process."""
+import itertools
 import json
 import sys
 from copy import copy
 from pathlib import Path
+from time import monotonic
 
 from pr_agent.algo import pr_processing
+from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.types import EDIT_TYPE
 from pr_agent.algo.run_details import get_run_details
 from pr_agent.cli import run
@@ -13,10 +16,29 @@ from pr_agent.tools.pr_reviewer import PRReviewer
 
 
 def main():
-    snapshot_path, metadata_path, *args = sys.argv[1:]
+    snapshot_path, metadata_path, progress_path, *args = sys.argv[1:]
     snapshot = json.loads(Path(snapshot_path).read_text())
     prepare_review = PRReviewer._prepare_pr_review
     render_patch = pr_processing.decouple_and_convert_to_hunks_with_lines_numbers
+    chat_completion = LiteLLMAIHandler.chat_completion
+    requests = itertools.count(1)
+
+    def progress(message):
+        with open(progress_path, "a", encoding="utf-8") as stream:
+            stream.write(message + "\n")
+
+    async def log_completion(handler, *args, **kwargs):
+        request = next(requests)
+        started = monotonic()
+        progress(f"model_request={request} status=started")
+        try:
+            result = await chat_completion(handler, *args, **kwargs)
+        except Exception as exc:
+            progress(f"model_request={request} status=failed seconds={monotonic() - started:.1f} "
+                     f"error_type={type(exc).__name__}")
+            raise
+        progress(f"model_request={request} status=completed seconds={monotonic() - started:.1f}")
+        return result
 
     def saved_changes(provider):
         refs = snapshot["diff_refs"]
@@ -62,6 +84,7 @@ def main():
     pr_processing.handle_patch_deletions = preserve_deletions
     pr_processing.decouple_and_convert_to_hunks_with_lines_numbers = render_with_deletions
     PRReviewer._prepare_pr_review = prepare_with_coverage
+    LiteLLMAIHandler.chat_completion = log_completion
     return run(args)
 
 
