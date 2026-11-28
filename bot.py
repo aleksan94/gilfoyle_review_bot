@@ -8,6 +8,7 @@ import time
 import tomllib
 from contextlib import closing
 from dataclasses import dataclass
+from html import escape
 from pathlib import Path
 from random import choice
 from urllib.error import HTTPError, URLError
@@ -662,13 +663,14 @@ def review_summary(snapshot, status, confirmed, duplicates=0):
     findings = result["findings"]
     count = len(findings)
     major = sum(item["severity"] in {"major", "critical"} for item in findings)
+    critical = any(item["severity"] == "critical" for item in findings)
     unknown = sum(item["severity"] == "unknown" for item in findings)
     if status == "publish_failed":
         text = f"Анализ сохранён. Опубликовано {confirmed} из {count} замечаний."
     elif status == "publish_stale":
         text = f"Версия MR или ссылка на задачу изменилась. Опубликовано {confirmed} из {count} замечаний. Запустите ревью повторно."
     elif coverage["partial"]:
-        text = f"Ревью частичное. Охват файлов {coverage['files_reviewed']} из {coverage['files_in_snapshot']}."
+        text = f"⚠️ Ревью частичное. Охват файлов {coverage['files_reviewed']} из {coverage['files_in_snapshot']}."
         if coverage["failed_chunks"]:
             text += f" Сбоев частей: {coverage['failed_chunks']}."
         if coverage["attachments_unavailable"]:
@@ -683,13 +685,16 @@ def review_summary(snapshot, status, confirmed, duplicates=0):
         if coverage["rejected_findings"]:
             text += f" Без привязки к diff: {coverage['rejected_findings']}."
     elif result["recommendation"] == "changes_required" or major:
-        text = f"Нужны исправления. Существенных замечаний: {major}."
+        verdict = "⛔ Нельзя merge" if critical else "⚠️ Можно merge после исправлений"
+        text = f"{verdict}. Нужны исправления. Существенных замечаний: {major}."
+    elif result["recommendation"] == "needs_review" or unknown:
+        text = "⚠️ Нужна ручная проверка."
     elif status == "published":
-        text = "Ревью завершено."
+        text = "✅ Можно merge. Ревью завершено."
     else:
-        text = "Анализ завершён."
+        text = "✅ Можно merge. Анализ завершён."
     if status not in {"publish_failed", "publish_stale"}:
-        if result["recommendation"] == "needs_review" and not major:
+        if coverage["partial"] and result["recommendation"] == "needs_review" and not major:
             text += " Нужна ручная проверка."
         if status == "published" and count:
             text += f" Опубликовано {confirmed} из {count} замечаний."
@@ -725,6 +730,20 @@ def review_markdown(snapshot, status, counts, link, iid, tracker_host):
     if isinstance(result, str):
         return "\n".join([*lines, result, ""])
     lines.extend([review_summary(snapshot, status, *counts) + review_provenance(snapshot, tracker_host), ""])
+    if requirements := result.get("requirements"):
+        statuses = {"met": "✅ Выполнено", "partial": "⚠️ Частично",
+                    "unmet": "❌ Не выполнено", "unverified": "❓ Требует проверки"}
+
+        def table_cell(value):
+            return re.sub(r"([\\|`*_\[\]])", r"\\\1", escape(" ".join(value.split())))
+
+        lines.extend(["## Соответствие требованиям", "",
+                      "| Требование | Статус | Основание |", "| --- | --- | --- |"])
+        for row in requirements:
+            criterion = table_cell(row["criterion"])
+            evidence = table_cell(row["evidence"])
+            lines.append(f"| {criterion} | {statuses[row['status']]} | {evidence} |")
+        lines.append("")
     levels = {"minor": "Мелкое", "major": "Существенное",
               "critical": "Критическое", "unknown": "Серьёзность не указана"}
     for index, finding in enumerate(result["findings"], 1):

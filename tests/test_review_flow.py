@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from agent_review import ReviewExportError, validate_review
 from bot import (
     StaleReview, context_prompt, enqueue, handle_callback, load_context, open_queue, permits, publish,
-    review_buttons, review_provenance, review_summary, save, task_status, work_once,
+    review_buttons, review_markdown, review_provenance, review_summary, save, task_status, work_once,
 )
 from gitlab import GitLab, find_task_keys
 from tracker import Tracker, TrackerIssueNotFound
@@ -85,6 +85,40 @@ class FakeGitLab:
 
 
 class FlowTests(unittest.TestCase):
+    def test_requirements_from_all_chunks_are_rendered_in_markdown(self):
+        saved = snapshot()
+        saved["task_context"] = {
+            "key": "CRM-12", "summary": "Проверка",
+            "description": "Сохранить A | B. Показать ошибку. Обновить таблицу.",
+            "images": [{"text": "Поддержать экспорт."}],
+        }
+        first = [
+            {"criterion": "Сохранить A | B.", "status": "met", "evidence": "save()"},
+            {"criterion": "Показать ошибку.", "status": "partial", "evidence": "Только в карточке."},
+            {"criterion": "Выдуманное требование.", "status": "met", "evidence": "save()"},
+        ]
+        second = [
+            {"criterion": "Сохранить A | B.", "status": "unmet", "evidence": "delete()"},
+            {"criterion": "Обновить таблицу.", "status": "unmet", "evidence": "refresh() удалён."},
+            {"criterion": "Поддержать экспорт.", "status": "met", "evidence": "export()"},
+        ]
+        metadata = {"total_chunks": 2, "failed_chunks": 0, "input_files": ["new.py"],
+                    "requirement_batches": [first, second]}
+        saved["review"] = validate_review(agent_response(), metadata, saved)
+        report = review_markdown(saved, "analysis_only", (0, 0), "https://example.org/mr/7", 7,
+                                 "tracker.yandex.ru")
+        self.assertIn("## Соответствие требованиям", report)
+        self.assertIn(r"Сохранить A \| B. | ❓ Требует проверки", report)
+        self.assertIn("Показать ошибку. | ⚠️ Частично", report)
+        self.assertIn("Обновить таблицу. | ❌ Не выполнено", report)
+        self.assertIn("Поддержать экспорт. | ✅ Выполнено", report)
+        self.assertNotIn("Выдуманное требование", report)
+        self.assertNotIn("Поддержать экспорт", review_summary(saved, "analysis_only", 0))
+
+        metadata.update(failed_chunks=1, requirement_batches=[first])
+        result = validate_review(agent_response(), metadata, saved)
+        self.assertEqual(result["requirements"][0]["status"], "unverified")
+
     @patch("bot.time.sleep")
     def test_tracker_failure_reason_and_bounded_retry(self, sleep):
         project = SimpleNamespace(tracker=Mock(), reviewer=None, tracker_host="tracker.example")

@@ -78,6 +78,11 @@ def main():
             [reviewer._chunked_patches_diff_list[index] for index in reviewer._chunked_results]
             if reviewer.review_chunk_count > 1 else [reviewer.patches_diff or ""]
         )
+        # PR-Agent keeps only the first non-empty value for custom review fields.
+        requirement_batches = [
+            chunk[1]["review"].get("requirements")
+            for _, chunk in sorted(getattr(reviewer, "_chunked_results", {}).items())
+        ]
         rendered = {line for prompt in prompts for line in prompt.splitlines() if line.startswith("## File: ")}
         Path(metadata_path).write_text(json.dumps({
             "total_chunks": reviewer.review_chunk_count,
@@ -87,6 +92,7 @@ def main():
                 if file.patch and not file.content_fetch_failed and f"## File: '{file.filename.strip()}'" in rendered
             ],
             "successful_requests": details.num_ai_calls if details else None,
+            "requirement_batches": requirement_batches,
         }))
         return result
 
