@@ -1,10 +1,15 @@
 import json
 import re
 from time import monotonic
+from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlencode
 from urllib.request import Request, build_opener
 
 from gitlab import NoRedirect
+
+
+class TrackerIssueNotFound(Exception):
+    pass
 
 
 class Tracker:
@@ -38,7 +43,12 @@ class Tracker:
 
     def context(self, key, *, describe_image=None):
         path = f"/issues/{quote(key, safe='')}"
-        issue, _ = self.get(path)
+        try:
+            issue, _ = self.get(path)
+        except HTTPError as exc:
+            if exc.code == 404:
+                raise TrackerIssueNotFound(key) from exc
+            raise
         description = issue.get("description") or ""
         if not isinstance(description, str) or not isinstance(issue["summary"], str):
             raise ValueError("Invalid Tracker issue")

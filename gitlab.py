@@ -74,13 +74,14 @@ class GitLab:
                 # Some GitLab instances omit pagination headers.
                 page = str(int(page) + 1) if len(values) == 100 else ""
 
-    def is_current(self, project, snapshot):
+    def is_current(self, project, snapshot, *, task_source=None):
         path = self.path(project, snapshot["iid"])
         versions = self.get(path + "/versions?per_page=1")
         mr = self.get(path)
         return bool(versions and versions[0]["id"] == snapshot["version_id"]
                     and mr.get("diff_refs") == snapshot["diff_refs"]
-                    and mr.get("sha") == snapshot["diff_refs"]["head_sha"])
+                    and mr.get("sha") == snapshot["diff_refs"]["head_sha"]
+                    and (task_source is None or task_source(mr) == task_source(snapshot)))
 
     def snapshot(self, project, iid):
         path = self.path(project, iid)

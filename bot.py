@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from random import choice
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -20,7 +20,7 @@ from dialogue import configure_dialogue, setting
 from git_repository import GitError, GitRepositoryCache
 from gitlab import TASK_KEY, GitLab, find_task_keys
 from review import ReviewError, Reviewer
-from tracker import Tracker
+from tracker import Tracker, TrackerIssueNotFound
 
 
 logger = logging.getLogger(__name__)
@@ -386,8 +386,9 @@ class StaleReview(RuntimeError):
 
 
 def require_current(project, snapshot):
-    if not project.gitlab.is_current(project.path, snapshot):
-        raise StaleReview("Версия diff изменилась. Запустите ревью повторно.")
+    source_check = {"task_source": lambda mr: saved_task_source(project, mr)} if "task_source" in snapshot else {}
+    if not project.gitlab.is_current(project.path, snapshot, **source_check):
+        raise StaleReview("Версия MR или ссылка на задачу изменилась. Запустите ревью заново.")
 
 
 def error_message(exc):
@@ -452,29 +453,118 @@ def publish(db, job_id, project, snapshot):
         record(index, discussion_id)
 
 
-def task_status(project, snapshot):
+def task_source(project, snapshot):
     if project.tracker is None:
-        return "git_pending"
-    keys = find_task_keys(snapshot["title"], snapshot["description"], snapshot["source_branch"],
+        return None
+    return find_task_keys(snapshot.get("title") or "", snapshot.get("description") or "",
+                          snapshot.get("source_branch") or "",
                           project.tracker_host, project.task_pattern)
-    if len(keys) > 1:
+
+
+def saved_task_source(project, snapshot):
+    if "task_source" in snapshot:
+        return snapshot["task_source"]
+    return task_source(project, snapshot)
+
+
+def task_status(project, snapshot):
+    keys = task_source(project, snapshot)
+    snapshot["task_source"] = keys
+    if keys is None:
+        snapshot["context_reason"] = "unconfigured"
+        return "awaiting_context"
+    if len(keys) != 1:
+        snapshot["context_reason"] = "ambiguous" if keys else "missing"
         snapshot["task_choices"] = keys
-        return "task_choice"
-    if not keys:
-        return "git_pending"
+        return "awaiting_context"
     snapshot["task_key"] = keys[0]
     return "tracker_pending"
 
 
 def load_context(project, snapshot):
-    try:
-        describe_image = project.reviewer.describe_image if isinstance(project.reviewer, AgentReviewer) else None
-        snapshot["task_context"] = project.tracker.context(snapshot["task_key"], describe_image=describe_image)
-        snapshot.pop("tracker_error", None)
-        return "git_pending"
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        snapshot["tracker_error"] = error_message(exc)
-        return "tracker_failed"
+    describe_image = project.reviewer.describe_image if isinstance(project.reviewer, AgentReviewer) else None
+    key = snapshot["task_key"]
+    for attempt in range(2):
+        try:
+            snapshot["task_context"] = project.tracker.context(key, describe_image=describe_image)
+            snapshot["task_url"] = f"https://{project.tracker_host}/{quote(key, safe='')}"
+            return "git_pending"
+        except TrackerIssueNotFound:
+            snapshot["context_reason"] = "not_found"
+            break
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            transient = (exc.code in {408, 429, 500, 502, 503, 504} if isinstance(exc, HTTPError)
+                         else isinstance(exc, (URLError, TimeoutError, ConnectionError)))
+            if transient and attempt == 0:
+                time.sleep(2)
+                continue
+            snapshot["context_reason"] = "load_failed"
+            snapshot["context_error"] = (
+                "Трекер отклонил запрос из-за прав доступа."
+                if isinstance(exc, HTTPError) and exc.code in {401, 403} else error_message(exc)
+            )
+            break
+    return "awaiting_context"
+
+
+def context_prompt(snapshot):
+    reason = snapshot.get("context_reason")
+    key = snapshot.get("task_key")
+    if reason == "unconfigured":
+        return "Яндекс Трекер для этого проекта не настроен. Доступно ревью изменений кода."
+    if reason == "missing":
+        text = ("В описании MR нет ссылки на задачу в Яндекс Трекере, "
+                "а в заголовке и имени исходной ветки нет ключа задачи.")
+    elif reason == "ambiguous" or snapshot.get("task_choices"):
+        keys = ", ".join(snapshot["task_choices"])
+        text = f"В MR найдено несколько ключей задач Яндекс Трекера ({keys})."
+    elif reason == "not_found":
+        text = f"Яндекс Трекер не нашёл задачу {key}."
+    else:
+        error = snapshot.get("context_error") or snapshot.get("tracker_error", "")
+        return f"Не удалось загрузить задачу {key} из Яндекс Трекера. {error}"
+    return f"{text} Укажите одну ссылку на нужную задачу в описании MR и запустите ревью заново."
+
+
+CONTEXT_WAIT = ("awaiting_context", "task_choice", "tracker_failed")
+
+
+def refresh_context_request(db, project, legacy, job_id, chat, user, snapshot):
+    previous = db.execute("""SELECT j.update_id, j.chat_id, j.user_id, r.snapshot
+        FROM review_jobs j JOIN gitlab_results r USING(update_id)
+        WHERE j.project IN (?, ?) AND j.mr_iid=? AND j.status IN (?, ?, ?)
+        ORDER BY j.update_id DESC LIMIT 1""",
+                          (project.key, legacy, str(snapshot["iid"]), *CONTEXT_WAIT)).fetchone()
+    if not previous:
+        return False
+    old_id, old_chat, old_user, raw = previous
+    old = json.loads(raw)
+    same_source = saved_task_source(project, old) == snapshot["task_source"]
+    with db:
+        if same_source and old["diff_refs"] == snapshot["diff_refs"] and (old_chat, old_user) == (chat, user):
+            updated = db.execute("""UPDATE review_jobs SET notice=1
+                WHERE update_id=? AND status IN (?, ?, ?)""", (old_id, *CONTEXT_WAIT))
+            if updated.rowcount:
+                db.execute("UPDATE review_jobs SET status='cancelled' WHERE update_id=?", (job_id,))
+                return True
+            return False
+        db.execute("""UPDATE review_jobs SET status='cancelled', notice=0
+            WHERE update_id=? AND status IN (?, ?, ?)""", (old_id, *CONTEXT_WAIT))
+        if same_source and old.get("context_reason") in {"not_found", "load_failed"}:
+            for name in ("context_reason", "context_error"):
+                if name in old:
+                    snapshot[name] = old[name]
+    return False
+
+
+def review_provenance(snapshot, tracker_host="tracker.yandex.ru"):
+    head = snapshot.get("diff_refs", {}).get("head_sha")
+    text = f"\nSHA проверенной версии {head}." if head else ""
+    if task := snapshot.get("task_context"):
+        key = task["key"]
+        url = snapshot.get("task_url") or f"https://{tracker_host}/{quote(key, safe='')}"
+        return f"{text}\nЗадача {key} · {task['summary']}\n{url}"
+    return f"{text}\nТребования задачи не проверялись."
 
 
 def chartime(started):
@@ -492,7 +582,7 @@ def review_summary(snapshot, status, confirmed):
     if status == "publish_failed":
         text = f"Анализ сохранён. Опубликовано {confirmed} из {count} замечаний."
     elif status == "publish_stale":
-        text = f"Версия diff изменилась. Опубликовано {confirmed} из {count} замечаний. Запустите ревью повторно."
+        text = f"Версия MR или ссылка на задачу изменилась. Опубликовано {confirmed} из {count} замечаний. Запустите ревью повторно."
     elif coverage["partial"]:
         text = f"Ревью частичное. Охват файлов {coverage['files_reviewed']} из {coverage['files_in_snapshot']}."
         if coverage["failed_chunks"]:
@@ -530,16 +620,14 @@ def review_summary(snapshot, status, confirmed):
 
 def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, started, dialogue=None):
     buttons = []
-    if status == "task_choice":
-        text = "Выберите задачу Трекера."
-        buttons = [[{"text": key[:64], "callback_data": f"task:{job_id}:{index}"}]
-                   for index, key in enumerate(snapshot["task_choices"][:99])]
-    elif status == "tracker_failed":
-        text = f"Собираю контекст. Трекер недоступен. {snapshot['tracker_error']}"
-        buttons = [[{"text": "Проверить только код", "callback_data": f"code:{job_id}"}]]
+    if status in CONTEXT_WAIT:
+        text = context_prompt(snapshot)
+        buttons = [[{"text": "Проверить без задачи", "callback_data": f"code:{job_id}"},
+                    {"text": "Отменить ревью", "callback_data": f"context_cancel:{job_id}"}]]
     elif status in {"awaiting_publish", "publish_failed", "publish_stale", "published", "analysis_only"}:
         confirmed = db.execute("SELECT COUNT(*) FROM publications WHERE update_id=?", (job_id,)).fetchone()[0]
         text = review_summary(snapshot, status, confirmed)
+        text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru")
         if error:
             text += f" {error}"
         if project and project.gitlab.write_token and status in {"awaiting_publish", "publish_failed"}:
@@ -547,6 +635,7 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
             buttons = [[{"text": label, "callback_data": f"publish:{job_id}"}]]
     elif status == "review_control":
         text = "Анализ контрольным Python-клиентом завершён. Результат сохранён."
+        text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru")
     elif status == "gitlab_loaded":
         text = "Контекст и рабочая копия сохранены. Исполнитель ревью не настроен."
     else:
@@ -586,11 +675,23 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
         if status == "pending":
             snapshot = project.gitlab.snapshot(project.path, iid)
             next_status = task_status(project, snapshot)
-            save(db, job_id, next_status, snapshot, notice=next_status == "task_choice")
+            legacy = project.path if resolve_project(projects, project.path) is project else None
+            if "task_source" in snapshot and refresh_context_request(db, project, legacy, job_id, chat, user, snapshot):
+                return
+            if snapshot.get("context_reason") in {"not_found", "load_failed"}:
+                next_status = "awaiting_context"
+            save(db, job_id, next_status, snapshot, notice=next_status == "awaiting_context")
         elif status == "tracker_pending":
             next_status = load_context(project, snapshot)
-            save(db, job_id, next_status, snapshot, notice=next_status == "tracker_failed")
+            save(db, job_id, next_status, snapshot, notice=next_status == "awaiting_context")
         elif status == "git_pending":
+            if not (snapshot.get("task_context") or snapshot.get("confirmed_without_task")):
+                next_status = task_status(project, snapshot)
+                save(db, job_id, next_status, snapshot, notice=next_status == "awaiting_context")
+                return
+            if snapshot.get("confirmed_without_task") and not project.gitlab.is_current(
+                    project.path, snapshot, task_source=lambda mr: saved_task_source(project, mr)):
+                raise StaleReview("Версия MR или ссылка на задачу изменилась. Запустите ревью заново.")
             with project.repositories.checkout(project.path, iid, snapshot["diff_refs"]) as checkout:
                 if isinstance(project.reviewer, AgentReviewer):
                     result = project.reviewer.review(
@@ -724,11 +825,17 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
         AND status IN ('pending','tracker_pending','git_pending','publish_pending') LIMIT 1""",
                         (project.key, legacy, iid)).fetchone()
     if active:
-        if status_only and active[1] is not None:
+        if active[1] is not None and (status_only or active[0] in {"pending", "tracker_pending"}):
             status, started = active
             stage = REVIEW_QUEUE.get(status, "Публикую замечания")
             return f"MR !{iid} · {stage} ({chartime(started)})", []
         return f"MR !{iid} · Уже в очереди или обрабатывается.", []
+    if status_only:
+        waiting = db.execute("""SELECT r.snapshot FROM review_jobs j JOIN gitlab_results r USING(update_id)
+            WHERE j.project IN (?, ?) AND j.mr_iid=? AND j.status IN (?, ?, ?)
+            ORDER BY j.update_id DESC LIMIT 1""", (project.key, legacy, iid, *CONTEXT_WAIT)).fetchone()
+        if waiting:
+            return f"MR !{iid} · Ожидаю решения о ревью без задачи. {context_prompt(json.loads(waiting[0]))}", []
     if not rerun:
         for job, old_chat, status, raw in db.execute("""SELECT j.update_id,j.chat_id,j.status,r.snapshot
             FROM review_jobs j JOIN gitlab_results r USING(update_id)
@@ -736,17 +843,20 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
             AND j.status IN ('awaiting_publish','publish_failed','published','analysis_only','review_control')
             ORDER BY j.update_id DESC LIMIT 1""", (project.key, legacy, iid)).fetchall():
             snapshot = json.loads(raw)
-            if not project.gitlab.is_current(project.path, snapshot):
+            source_check = {"task_source": lambda mr: saved_task_source(project, mr)} if "title" in snapshot else {}
+            if not project.gitlab.is_current(project.path, snapshot, **source_check):
                 break
             if status == "review_control":
-                return f"MR !{iid} · Результат контрольного ревью уже сохранён.", []
+                return (f"MR !{iid} · Результат контрольного ревью уже сохранён."
+                        + review_provenance(snapshot, project.tracker_host), [])
             confirmed = db.execute("SELECT COUNT(*) FROM publications WHERE update_id=?", (job,)).fetchone()[0]
             buttons = []
             if (not status_only and old_chat == chat and project.gitlab.write_token
                     and status in {"awaiting_publish", "publish_failed"}):
                 label = "Опубликовать в MR" if status == "awaiting_publish" else "Повторить публикацию"
                 buttons.append([{"text": label, "callback_data": f"publish:{job}"}])
-            return f"MR !{iid} · {review_summary(snapshot, status, confirmed)}", buttons
+            return (f"MR !{iid} · {review_summary(snapshot, status, confirmed)}"
+                    + review_provenance(snapshot, project.tracker_host), buttons)
     if status_only:
         return f"MR !{iid} · Для текущей версии diff результата ревью нет.", []
     queued = enqueue(db, update_id, chat, user, project.key, iid, legacy_project=legacy,
@@ -945,54 +1055,96 @@ def handle_message(db, token, message, update_id, username, projects, users, cha
     notify(token, chat_id, reply, reply_parameters={"message_id": message["message_id"]})
 
 
-CALLBACK = re.compile(r"(task|code|publish):([0-9]{1,18})(?::([0-9]{1,6}))?")
+CALLBACK = re.compile(r"(code|context_cancel|publish):([0-9]{1,18})")
 
 
 def handle_callback(db, token, query, projects, users, chats, dialogue=None):
     answer = "Действие уже обработано или недоступно."
+    context_answer = False
+    clear_context_buttons = None
     match = CALLBACK.fullmatch(query.get("data") or "")
     cancellation = re.fullmatch(r"cancel:([0-9]{1,18})", query.get("data") or "")
     if cancellation and dialogue:
         answer = confirm_queue_action(db, int(cancellation[1]), query.get("message", {}).get("chat", {}).get("id"),
                                       query["from"]["id"], dialogue, projects, users, chats)
     elif match:
-        action, job_id, index = match.groups()
-        row = db.execute("""SELECT j.chat_id, j.project, j.status, r.snapshot FROM review_jobs j
+        action, job_id = match.groups()
+        row = db.execute("""SELECT j.chat_id, j.project, j.status, r.snapshot, j.user_id, j.mr_iid, j.running
+            FROM review_jobs j
             JOIN gitlab_results r USING(update_id) WHERE j.update_id=?""", (job_id,)).fetchone()
         if row:
-            chat, key, status, raw = row
+            chat, key, status, raw, owner, iid, running = row
             project = resolve_project(projects, key)
             user = query["from"]["id"]
             if query.get("message", {}).get("chat", {}).get("id") == chat and permits(project, user, chat, users, chats):
                 snapshot = json.loads(raw)
+                canonical = next(name for name, candidate in projects.items() if candidate is project)
+                legacy = project.path if resolve_project(projects, project.path) is project else None
                 with db:
                     next_status = None
-                    if action == "task" and status == "task_choice" and index is not None:
-                        choices = snapshot["task_choices"]
-                        if int(index) < len(choices):
-                            snapshot["task_key"] = choices[int(index)]
-                            next_status = "tracker_pending"
-                    elif action == "code" and status == "tracker_failed":
-                        next_status = "git_pending"
+                    if status in CONTEXT_WAIT and user == owner:
+                        if action == "context_cancel":
+                            next_status = "cancelled"
+                        elif action == "code":
+                            next_status = "git_pending"
+                            snapshot["confirmed_without_task"] = True
+                            snapshot.pop("tracker_error", None)
                     elif (action == "publish" and status in {"awaiting_publish", "publish_failed"}
                           and project.publication != "disabled" and project.gitlab.write_token):
                         next_status = "publish_pending"
+                    if action in {"code", "context_cancel"} and user == owner:
+                        context_answer = True
+                        if status == "cancelled":
+                            answer = "Ревью уже отменено."
+                            clear_context_buttons = (chat, project, iid)
+                        elif status == "git_pending" and snapshot.get("confirmed_without_task"):
+                            answer = ("Ревью без задачи уже выполняется." if running
+                                      else "Ревью без задачи уже в очереди.")
+                            clear_context_buttons = (chat, project, iid)
+                        elif snapshot.get("confirmed_without_task"):
+                            answer = "Решение о проверке без задачи уже принято. Запросите статус ревью."
+                            clear_context_buttons = (chat, project, iid)
                     if next_status:
                         updated = db.execute("""UPDATE review_jobs SET status=?, user_id=?, notice=0
-                            WHERE update_id=? AND status=?""", (next_status, user, job_id, status))
+                            WHERE update_id=? AND status=? AND (? != 'code' OR NOT EXISTS (
+                                SELECT 1 FROM review_jobs WHERE project IN (?, ?) AND mr_iid=?
+                                AND status IN ('pending','tracker_pending','git_pending','publish_pending')
+                            ))""", (next_status, user, job_id, status, action, canonical, legacy, iid))
                         if updated.rowcount:
                             db.execute("UPDATE gitlab_results SET snapshot=?, error=NULL WHERE update_id=?",
                                        (json.dumps(snapshot, ensure_ascii=False), job_id))
-                            answer = "Действие добавлено в очередь."
+                            if next_status == "cancelled":
+                                answer = "Ревью отменено."
+                                clear_context_buttons = (chat, project, iid)
+                            elif action == "code":
+                                answer = "Ревью без задачи поставлено в очередь."
+                                clear_context_buttons = (chat, project, iid)
+                            else:
+                                answer = "Действие добавлено в очередь."
+                        elif action == "code":
+                            answer = "Для этого MR уже обрабатывается запрос. Запросите статус ревью."
     try:
-        completed = answer.startswith(("Действие добавлено", "Отменено заданий"))
-        response = voiced(answer, dialogue if completed else None,
-                          category="result" if completed else "callback_error")
-        intro, _, facts = response.partition("\n\n")
-        response = f"{intro[:198 - len(facts)]}\n\n{facts}"
+        response = answer
+        if not context_answer:
+            completed = answer.startswith(("Действие добавлено", "Отменено заданий"))
+            response = voiced(answer, dialogue if completed else None,
+                              category="result" if completed else "callback_error")
+            intro, _, facts = response.partition("\n\n")
+            response = f"{intro[:198 - len(facts)]}\n\n{facts}"
         telegram(token, "answerCallbackQuery", callback_query_id=query["id"], text=response)
     except (OSError, RuntimeError):
         logger.warning("Telegram callback acknowledgement failed")
+    if clear_context_buttons and (message_id := query.get("message", {}).get("message_id")):
+        chat, project, iid = clear_context_buttons
+        try:
+            telegram(token, "editMessageReplyMarkup", chat_id=chat, message_id=message_id,
+                     reply_markup={"inline_keyboard": [[{"text": f"MR !{iid}",
+                                                        "url": project.gitlab.link(project.path, iid)}]]})
+        except HTTPError as exc:
+            if exc.code != 400:
+                logger.warning("Telegram review context buttons update failed: HTTP %s", exc.code)
+        except (OSError, RuntimeError):
+            logger.warning("Telegram review context buttons update failed")
 
 
 def poll_once(db_path, token, projects, users, chats, offset, username, dialogue=None):

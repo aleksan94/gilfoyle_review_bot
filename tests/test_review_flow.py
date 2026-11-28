@@ -3,14 +3,16 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from agent_review import ReviewExportError, validate_review
 from bot import (
-    StaleReview, enqueue, handle_callback, open_queue, permits, publish,
-    review_summary, save, task_status, work_once,
+    StaleReview, context_prompt, enqueue, handle_callback, load_context, open_queue, permits, publish,
+    review_provenance, review_summary, save, task_status, work_once,
 )
-from gitlab import find_task_keys
+from gitlab import GitLab, find_task_keys
+from tracker import Tracker, TrackerIssueNotFound
 
 
 def snapshot():
@@ -80,6 +82,126 @@ class FakeGitLab:
 
 
 class FlowTests(unittest.TestCase):
+    @patch("bot.time.sleep")
+    def test_tracker_failure_reason_and_bounded_retry(self, sleep):
+        project = SimpleNamespace(tracker=Mock(), reviewer=None, tracker_host="tracker.example")
+        data = {"task_key": "CRM-12"}
+        issue = {"key": "CRM-12", "summary": "Проверить договор"}
+        project.tracker.context.side_effect = [TimeoutError(), issue]
+        self.assertEqual(load_context(project, data), "git_pending")
+        self.assertEqual(project.tracker.context.call_count, 2)
+        sleep.assert_called_once()
+        self.assertIn("https://tracker.example/CRM-12", review_provenance(data))
+        self.assertIn(issue["summary"], review_provenance(data))
+
+        for error, reason, message, calls in (
+            (TrackerIssueNotFound(), "not_found", "не нашёл задачу CRM-12", 1),
+            (HTTPError("", 403, "", {}, None), "load_failed", "из-за прав доступа", 1),
+            (HTTPError("", 404, "", {}, None), "load_failed", "HTTP 404", 1),
+            (TimeoutError(), "load_failed", "истекло время ожидания", 2),
+        ):
+            with self.subTest(reason=reason, message=message):
+                data = {"task_key": "CRM-12"}
+                project.tracker.context.reset_mock()
+                project.tracker.context.side_effect = error
+                self.assertEqual(load_context(project, data), "awaiting_context")
+                self.assertEqual(data["context_reason"], reason)
+                self.assertIn(message, context_prompt(data))
+                self.assertEqual(project.tracker.context.call_count, calls)
+
+    def test_issue_endpoint_404_is_distinguished_from_other_tracker_errors(self):
+        tracker = Tracker("token", "org")
+        with patch.object(tracker, "get", side_effect=HTTPError("", 404, "", {}, None)):
+            with self.assertRaises(TrackerIssueNotFound):
+                tracker.context("CRM-12")
+
+    @patch("bot.telegram")
+    @patch("bot.notify", return_value=True)
+    def test_context_confirmation_and_relaunch_with_corrected_link(self, notify, telegram):
+        db = self.enterContext(closing(open_queue(":memory:")))
+        key = "gitlab.example/group/project"
+        gitlab = Mock()
+        mr = dict(snapshot(), title="Review bot test 2", description="", source_branch="review-bot-test-2")
+        gitlab.snapshot.side_effect = lambda *args: dict(mr)
+        gitlab.link.return_value = "https://gitlab.example/group/project/-/merge_requests/7"
+        project = SimpleNamespace(key=key, path="group/project", chats=None, gitlab=gitlab, reviewer=None,
+                                  tracker=Mock(), tracker_host="tracker.example", task_pattern=r"\bCRM-\d+\b")
+        projects = {key: project}
+
+        def work():
+            work_once(db, projects, "token", {17, 18}, {-10})
+
+        def status(job):
+            return db.execute("SELECT status FROM review_jobs WHERE update_id=?", (job,)).fetchone()[0]
+
+        def callback(data, user=17):
+            handle_callback(db, "token", {"id": "id", "data": data,
+                            "message": {"chat": {"id": -10}, "message_id": 10}, "from": {"id": user}},
+                            projects, {17, 18}, {-10})
+
+        enqueue(db, 1, -10, 17, key, "7")
+        work()
+        self.assertEqual(status(1), "awaiting_context")
+        self.assertIn("нет ссылки", notify.call_args.args[2])
+        self.assertEqual([button["text"] for button in notify.call_args.kwargs["reply_markup"]["inline_keyboard"][0]],
+                         ["Проверить без задачи", "Отменить ревью"])
+        project.tracker.context.assert_not_called()
+        callback("code:1", user=18)
+        self.assertEqual(status(1), "awaiting_context")
+        enqueue(db, 2, -10, 17, key, "7")
+        work()
+        self.assertEqual(status(2), "cancelled")
+        self.assertEqual(status(1), "awaiting_context")
+        mr["description"] = "https://tracker.example/CRM-12"
+        enqueue(db, 3, -10, 17, key, "7")
+        callback("code:1")
+        self.assertEqual(status(1), "awaiting_context")
+        work()
+        self.assertEqual(status(1), "cancelled")
+        self.assertEqual(status(3), "tracker_pending")
+        project.tracker.context.return_value = {"key": "CRM-12", "summary": "Договор"}
+        work()
+        self.assertEqual(status(3), "git_pending")
+        project.tracker.context.assert_called_once_with("CRM-12", describe_image=None)
+
+        save(db, 3, "cancelled")
+        mr["description"] = ""
+        enqueue(db, 4, -10, 17, key, "7")
+        work()
+        callback("context_cancel:4")
+        self.assertEqual(telegram.call_args_list[-2].kwargs["text"], "Ревью отменено.")
+        self.assertEqual(telegram.call_args.args[1], "editMessageReplyMarkup")
+        self.assertEqual(telegram.call_args.kwargs["reply_markup"]["inline_keyboard"],
+                         [[{"text": "MR !7", "url": gitlab.link.return_value}]])
+        callback("context_cancel:4")
+        self.assertEqual(telegram.call_args_list[-2].kwargs["text"], "Ревью уже отменено.")
+        callback("code:4")
+        self.assertEqual(status(4), "cancelled")
+
+        enqueue(db, 5, -10, 17, key, "7")
+        work()
+        callback("code:5")
+        self.assertEqual(telegram.call_args_list[-2].kwargs["text"], "Ревью без задачи поставлено в очередь.")
+        self.assertEqual(telegram.call_args.args[1], "editMessageReplyMarkup")
+        callback("code:5")
+        self.assertEqual(telegram.call_args_list[-2].kwargs["text"], "Ревью без задачи уже в очереди.")
+        with db:
+            db.execute("UPDATE review_jobs SET running=1 WHERE update_id=5")
+        callback("code:5")
+        self.assertEqual(telegram.call_args_list[-2].kwargs["text"], "Ревью без задачи уже выполняется.")
+        self.assertEqual(status(5), "git_pending")
+        saved = db.execute("SELECT snapshot FROM gitlab_results WHERE update_id=5").fetchone()[0]
+        self.assertIn('"confirmed_without_task": true', saved)
+        self.assertIn("Требования задачи не проверялись.", review_provenance(mr))
+        self.assertIn(mr["diff_refs"]["head_sha"], review_provenance(mr))
+
+    def test_current_diff_also_checks_task_source_when_requested(self):
+        gitlab = GitLab("gitlab.example", "token")
+        saved = dict(snapshot(), description="https://tracker.example/CRM-11")
+        current = dict(saved, sha=saved["diff_refs"]["head_sha"], description="https://tracker.example/CRM-12")
+        with patch.object(gitlab, "get", side_effect=[[{"id": saved["version_id"]}], current]):
+            self.assertFalse(gitlab.is_current("group/project", saved, task_source=lambda mr: mr["description"]))
+
     def test_both_sides_rename_and_suggestion(self):
         review = checked()
         new, old = review["findings"]
@@ -130,7 +252,8 @@ class FlowTests(unittest.TestCase):
     def test_callback_authorization_deduplication_and_worker_resume(self, notify, telegram):
         gitlab = FakeGitLab()
         gitlab.fail_second = False
-        project = SimpleNamespace(gitlab=gitlab, path="group/project", publication="manual", chats={-10})
+        project = SimpleNamespace(gitlab=gitlab, path="group/project", publication="manual", chats={-10},
+                                  tracker_host="tracker.yandex.ru")
         projects = {"gitlab.example.com/group/project": project}
         saved = snapshot()
         saved["review"] = checked(saved)
@@ -160,10 +283,12 @@ class FlowTests(unittest.TestCase):
         project = SimpleNamespace(tracker=object(), tracker_host="tracker.example",
                                   task_pattern="TEAM-[0-9]+", chats={-10})
         data = {"title": "TEAM-2", "description": "", "source_branch": "TEAM-3"}
-        self.assertEqual(task_status(project, data), "task_choice")
+        self.assertEqual(task_status(project, data), "awaiting_context")
+        self.assertEqual(data["context_reason"], "ambiguous")
         self.assertEqual(data["task_choices"], ["TEAM-2", "TEAM-3"])
         project.tracker = None
-        self.assertEqual(task_status(project, data), "git_pending")
+        self.assertEqual(task_status(project, data), "awaiting_context")
+        self.assertEqual(data["context_reason"], "unconfigured")
         self.assertTrue(permits(project, 17, -10, {17}, {-10, -11}))
         self.assertFalse(permits(project, 17, -11, {17}, {-10, -11}))
         self.assertFalse(permits(None, 17, -10, {17}, {-10}))
