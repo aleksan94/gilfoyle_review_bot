@@ -76,6 +76,29 @@ class DialogueQueueTest(unittest.TestCase):
         self.dialogue.style.assert_not_called()
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM review_jobs").fetchone()[0], 2)
 
+    def test_follow_up_retries_rejected_review_from_history(self):
+        self.project.path = "group/project"
+        self.dialogue.limits.update(history_messages=12, history_seconds=1800, context_chars=12000,
+                                    requests_per_minute=10, user_jobs=2, total_jobs=10)
+        target = "https://git.example/group/project/-/merge_requests/524"
+        self.dialogue.decide = Mock(return_value={"action": "review", "target": target, "text": ""})
+        self.dialogue.style = Mock()
+        bot.enqueue(self.db, 1, -10, 1, self.key, "522")
+        with self.db:
+            self.db.execute("INSERT INTO dialogue_turns VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (2, -10, 0, 1, bot.time.time(),
+                             f"Проверь {target}",
+                             "MR !524 · Достигнут ваш лимит одновременных ревью (2)."))
+        with patch.object(bot, "notify") as notify:
+            bot.handle_dialogue(self.db, "token", -10, 1, {"message_id": 3}, 3,
+                                "@review_bot А сейчас получится запустить?", self.dialogue,
+                                self.projects, self.users, self.chats, "review_bot")
+        self.assertEqual(self.db.execute("SELECT mr_iid, status FROM review_jobs WHERE update_id=3").fetchone(),
+                         ("524", "pending"))
+        self.assertEqual(notify.call_args.args[2], "MR !524 · Поставил в очередь.")
+        self.assertEqual(self.dialogue.decide.call_args.args[0]["history"][0][0], f"Проверь {target}")
+        self.dialogue.style.assert_not_called()
+
     def test_completed_review_reused_without_enqueue(self):
         self.project.path = "group/project"
         self.project.gitlab = Mock()

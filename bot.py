@@ -1007,7 +1007,7 @@ def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, p
                                 category=failure_voice(exc)), []
     else:
         if decision["action"] != "reply":
-            if answer and not any(reason in answer for reason in (USER_QUEUE_LIMIT, TOTAL_QUEUE_LIMIT)):
+            if answer and category not in {"review", "status"}:
                 answer = voiced(answer, dialogue, category=category, context=context)
         elif not decision["text"].strip():
             answer = voiced(answer, category="format")
