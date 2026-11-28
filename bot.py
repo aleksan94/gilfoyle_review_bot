@@ -325,6 +325,8 @@ def open_queue(path):
             update_id INTEGER NOT NULL, finding INTEGER NOT NULL, discussion_id TEXT NOT NULL,
             PRIMARY KEY (update_id, finding)
         )""")
+        if "duplicate" not in {row[1] for row in db.execute("PRAGMA table_info(publications)")}:
+            db.execute("ALTER TABLE publications ADD COLUMN duplicate INTEGER NOT NULL DEFAULT 0")
         db.execute("""CREATE TABLE IF NOT EXISTS dialogue_turns (
             update_id INTEGER PRIMARY KEY, chat INTEGER, topic INTEGER, user INTEGER,
             created REAL, message TEXT, answer TEXT)""")
@@ -412,18 +414,48 @@ def error_message(exc):
     return "Не удалось обработать ответ сервиса или прочитать данные."
 
 
-def find_publications(project, iid, markers, writer_id):
-    indexed = {}
+PUBLICATION_MARKER = re.compile(r"<!-- review-bot:[a-f0-9]{32}:\d+ -->\s*$")
+
+
+def publication_notes(project, iid, writer_id):
     for discussion in project.gitlab.discussions(project.path, iid):
-        for note in discussion["notes"]:
-            if (note.get("author") or {}).get("id") != writer_id:
-                continue
-            body = note.get("body") or ""
-            if marker := re.search(r"<!-- review-bot:[a-f0-9]{32}:\d+ -->\s*$", body):
-                key = marker.group().strip()
-                if key in markers:
-                    indexed[key] = discussion["id"]
+        notes = discussion["notes"]
+        if not notes:
+            continue
+        note = notes[0]
+        if (note.get("author") or {}).get("id") != writer_id:
+            continue
+        body = note.get("body") or ""
+        if marker := PUBLICATION_MARKER.search(body):
+            yield discussion["id"], marker.group().strip(), body[:marker.start()].strip(), note
+
+
+def find_publications(notes, markers):
+    indexed = {}
+    for discussion_id, marker, _, _ in notes:
+        if marker in markers:
+            indexed[marker] = discussion_id
     return indexed
+
+
+def find_duplicate(reviewer, notes, body, position):
+    paths = {position.get("old_path"), position.get("new_path")} - {None}
+    candidates = []
+    coordinates = ("base_sha", "start_sha", "head_sha", "old_path", "new_path", "old_line", "new_line")
+    for discussion_id, _, existing_body, note in notes:
+        existing = note.get("position") or {}
+        if (not note.get("resolvable") or note.get("resolved")
+                or not paths.intersection((existing.get("old_path"), existing.get("new_path")))):
+            continue
+        if body == existing_body and all(position.get(key) == existing.get(key) for key in coordinates):
+            return discussion_id
+        candidates.append({
+            "id": discussion_id, "body": existing_body,
+            "position": {key: existing.get(key) for key in coordinates},
+        })
+    if candidates and reviewer:
+        return reviewer.find_duplicate(body, position, candidates)
+    return None
 
 
 def publish(db, job_id, project, snapshot):
@@ -436,17 +468,19 @@ def publish(db, job_id, project, snapshot):
     if not pending:
         return
 
-    def record(index, discussion_id):
+    def record(index, discussion_id, *, duplicate=False):
         with db:
-            db.execute("INSERT OR IGNORE INTO publications VALUES (?, ?, ?)", (job_id, index, discussion_id))
+            db.execute("""INSERT OR IGNORE INTO publications (update_id, finding, discussion_id, duplicate)
+                VALUES (?, ?, ?, ?)""", (job_id, index, discussion_id, duplicate))
 
     writer_id = project.gitlab.writer_id()
-    recovered = find_publications(project, snapshot["iid"], pending, writer_id)
+    iid = snapshot["iid"]
+    notes = list(publication_notes(project, iid, writer_id))
+    recovered = find_publications(notes, pending)
     for marker, index in pending.items():
         if marker in recovered:
             record(index, recovered[marker])
             continue
-        require_current(project, snapshot)
         finding = findings[index]
         level = {"minor": "Мелкое", "major": "Существенное",
                  "critical": "Критическое", "unknown": "Серьёзность не указана"}[finding["severity"]]
@@ -454,11 +488,16 @@ def publish(db, job_id, project, snapshot):
         if finding.get("suggestion") is not None:
             suggestion = finding["suggestion"]
             body += f"\n\n```suggestion:-0+0\n{suggestion}\n```"
-        body += f"\n\n{marker}"
+        position = finding["position"]
+        duplicate = find_duplicate(project.reviewer, notes, body, position)
+        require_current(project, snapshot)
+        if duplicate is not None:
+            record(index, duplicate, duplicate=True)
+            continue
         try:
-            discussion_id = project.gitlab.discuss(project.path, snapshot["iid"], body, finding["position"])
+            discussion_id = project.gitlab.discuss(project.path, iid, f"{body}\n\n{marker}", position)
         except (OSError, KeyError, ValueError):
-            discussion_id = find_publications(project, snapshot["iid"], {marker}, writer_id).get(marker)
+            discussion_id = find_publications(publication_notes(project, iid, writer_id), {marker}).get(marker)
             if discussion_id is None:
                 raise
         record(index, discussion_id)
@@ -583,7 +622,12 @@ def chartime(started):
     return f"{seconds // 60} мин {seconds % 60} с"
 
 
-def review_summary(snapshot, status, confirmed):
+def publication_counts(db, job_id):
+    return db.execute("""SELECT COUNT(*) - COALESCE(SUM(duplicate), 0), COALESCE(SUM(duplicate), 0)
+        FROM publications WHERE update_id=?""", (job_id,)).fetchone()
+
+
+def review_summary(snapshot, status, confirmed, duplicates=0):
     result = snapshot["review"]
     coverage = result["coverage"]
     findings = result["findings"]
@@ -626,6 +670,10 @@ def review_summary(snapshot, status, confirmed):
             text += f" Мелких замечаний: {count}. Цивилизация переживёт."
         if unknown:
             text += f" Без оценки серьёзности: {unknown}."
+    if count:
+        text += f" Всего замечаний по ревью: {count}."
+    if duplicates:
+        text += f" Уже есть в МР: {duplicates}."
     return text
 
 
@@ -636,8 +684,7 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
         buttons = [[{"text": "Проверить без задачи", "callback_data": f"code:{job_id}"},
                     {"text": "Отменить ревью", "callback_data": f"context_cancel:{job_id}"}]]
     elif status in {"awaiting_publish", "publish_failed", "publish_stale", "published", "analysis_only"}:
-        confirmed = db.execute("SELECT COUNT(*) FROM publications WHERE update_id=?", (job_id,)).fetchone()[0]
-        text = review_summary(snapshot, status, confirmed)
+        text = review_summary(snapshot, status, *publication_counts(db, job_id))
         text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru")
         if error:
             text += f" {error}"
@@ -749,9 +796,9 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
         logger.info("job=%s project=%s mr=%s head=%s stage=%s seconds=%.1f",
                     job_id, key, iid, head, status, time.monotonic() - begin)
         if status == "publish_pending":
-            confirmed = db.execute("SELECT COUNT(*) FROM publications WHERE update_id=?", (job_id,)).fetchone()[0]
-            logger.info("job=%s confirmed=%s unconfirmed=%s", job_id, confirmed,
-                        len(snapshot["review"]["findings"]) - confirmed)
+            confirmed, duplicates = publication_counts(db, job_id)
+            logger.info("job=%s published=%s duplicates=%s pending=%s", job_id, confirmed, duplicates,
+                        len(snapshot["review"]["findings"]) - confirmed - duplicates)
 
 
 def work_once(db, projects, token, users, chats, dialogue=None):
@@ -864,13 +911,12 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
             if status == "review_control":
                 return (f"MR !{iid} · Результат контрольного ревью уже сохранён."
                         + review_provenance(snapshot, project.tracker_host), [])
-            confirmed = db.execute("SELECT COUNT(*) FROM publications WHERE update_id=?", (job,)).fetchone()[0]
             buttons = []
             if (not status_only and old_chat == chat and project.gitlab.write_token
                     and status in {"awaiting_publish", "publish_failed"}):
                 label = "Опубликовать в MR" if status == "awaiting_publish" else "Повторить публикацию"
                 buttons.append([{"text": label, "callback_data": f"publish:{job}"}])
-            return (f"MR !{iid} · {review_summary(snapshot, status, confirmed)}"
+            return (f"MR !{iid} · {review_summary(snapshot, status, *publication_counts(db, job))}"
                     + review_provenance(snapshot, project.tracker_host), buttons)
     if status_only:
         return f"MR !{iid} · Для текущей версии diff результата ревью нет.", []

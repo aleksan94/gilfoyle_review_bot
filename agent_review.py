@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from dialogue import load_prompt
-from review import ReviewError
+from review import ReviewError, Reviewer
 
 
 VERSION = "0.50.0"
@@ -163,6 +163,10 @@ class AgentReviewer:
         self.model = model
         self.token = token
         self.image_model = image_model or model
+        self.publication_reviewer = Reviewer(endpoint, model, token)
+
+    def find_duplicate(self, body, position, candidates):
+        return self.publication_reviewer.find_duplicate(body, position, candidates)
 
     def describe_image(self, data, mime, source_text, *, timeout=45):
         headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json",

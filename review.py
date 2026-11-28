@@ -220,6 +220,22 @@ class Reviewer:
         except (ValueError, TypeError, KeyError, IndexError):
             raise ReviewError("API модели вернул неожиданный ответ.") from None
 
+    def find_duplicate(self, body, position, candidates):
+        prompt = Path(__file__).with_name("prompts").joinpath("publication.txt").read_text(encoding="utf-8")
+        choice = self.complete([
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": json.dumps({
+                "finding": {"body": body, "position": position}, "discussions": candidates,
+            }, ensure_ascii=False)},
+        ], allow_tools=False, session_id=uuid4().hex, output_tokens=1024)
+        try:
+            discussion_id = json.loads(choice["message"]["content"])
+        except (KeyError, ValueError, TypeError):
+            raise ReviewError("Модель вернула некорректный ответ при проверке дублей.") from None
+        if discussion_id is None or any(discussion_id == item["id"] for item in candidates):
+            return discussion_id
+        raise ReviewError("Модель вернула неизвестный ID обсуждения при проверке дублей.")
+
     def review(self, checkout, snapshot, project, diff):
         context = {key: snapshot.get(key) for key in (
             "iid", "title", "description", "task_key", "task_context", "diff_refs",

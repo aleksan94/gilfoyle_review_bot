@@ -75,7 +75,10 @@ class FakeGitLab:
         if self.posts == 2 and self.fail_second:
             raise TimeoutError
         discussion_id = f"discussion-{self.posts}"
-        self.notes.append({"id": discussion_id, "notes": [{"body": body, "author": {"id": 1}}]})
+        self.notes.append({"id": discussion_id, "notes": [{
+            "body": body, "author": {"id": 1}, "position": position,
+            "resolvable": True, "resolved": False,
+        }]})
         if self.posts == 1:
             raise TimeoutError
         return discussion_id
@@ -227,7 +230,7 @@ class FlowTests(unittest.TestCase):
         saved = snapshot()
         saved["review"] = checked(saved)
         gitlab = FakeGitLab()
-        project = SimpleNamespace(gitlab=gitlab, path="group/project")
+        project = SimpleNamespace(gitlab=gitlab, path="group/project", reviewer=None)
         with tempfile.TemporaryDirectory() as directory:
             db_path = Path(directory) / "test.sqlite"
             with closing(open_queue(db_path)) as db:
@@ -247,13 +250,45 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(gitlab.posts, 3)
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM publications").fetchone(), (2,))
 
+    def test_publication_skips_open_duplicates_without_changing_review(self):
+        saved = snapshot()
+        saved["review"] = checked(saved)
+        gitlab = FakeGitLab()
+        gitlab.fail_second = False
+        reviewer = Mock()
+        project = SimpleNamespace(gitlab=gitlab, path="group/project", reviewer=reviewer)
+        with tempfile.TemporaryDirectory() as directory, closing(open_queue(Path(directory) / "test.sqlite")) as db:
+            publish(db, 21, project, saved)
+            saved["publication_key"] = "e" * 32
+            saved["review"]["findings"][0]["title"] = "Та же проблема другими словами"
+            gitlab.notes[1]["notes"][0]["resolved"] = True
+            reviewer.find_duplicate.side_effect = ["discussion-1", None]
+            publish(db, 22, project, saved)
+            publish(db, 22, project, saved)
+            self.assertEqual(gitlab.posts, 3)
+            self.assertEqual(reviewer.find_duplicate.call_count, 2)
+            for call in reviewer.find_duplicate.call_args_list:
+                self.assertEqual([item["id"] for item in call.args[2]], ["discussion-1"])
+            self.assertEqual(db.execute("""SELECT discussion_id, duplicate FROM publications
+                WHERE update_id=22 ORDER BY finding""").fetchall(), [("discussion-1", 1), ("discussion-3", 0)])
+            self.assertEqual(len(saved["review"]["findings"]), 2)
+            self.assertIn("Всего замечаний по ревью: 2", review_summary(saved, "published", 1, 1))
+            self.assertIn("Уже есть в МР: 1", review_summary(saved, "published", 1, 1))
+            reviewer.reset_mock()
+            saved["publication_key"] = "d" * 32
+            gitlab.notes[0]["notes"][0]["body"] = gitlab.notes[0]["notes"][0]["body"].replace(
+                "Добавление", "Та же проблема другими словами")
+            publish(db, 23, project, saved)
+            reviewer.find_duplicate.assert_not_called()
+            self.assertEqual(gitlab.posts, 3)
+
     @patch("bot.telegram", return_value=True)
     @patch("bot.notify", return_value=True)
     def test_callback_authorization_deduplication_and_worker_resume(self, notify, telegram):
         gitlab = FakeGitLab()
         gitlab.fail_second = False
         project = SimpleNamespace(gitlab=gitlab, path="group/project", publication="manual", chats={-10},
-                                  tracker_host="tracker.yandex.ru")
+                                  tracker_host="tracker.yandex.ru", reviewer=None)
         projects = {"gitlab.example.com/group/project": project}
         saved = snapshot()
         saved["review"] = checked(saved)
