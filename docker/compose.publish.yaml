@@ -7,4 +7,4 @@ services:
 
 secrets:
   gitlab_write_token:
-    file: ./.local/gitlab-write-token
+    file: ./.local/secrets/gitlab-write-token

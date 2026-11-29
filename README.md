@@ -4,11 +4,18 @@ Telegram-бот для ревью GitLab merge requests. Бот проверяе
 
 ## Первый запуск
 
-Из корня репозитория скопируйте `.env.example` в `.env` и создайте каталог `.local/`.
+Из корня репозитория создайте `.env` и каталог для токенов.
 
-1. Создайте бота через [@BotFather](https://t.me/BotFather). Сохраните токен в `.local/telegram-token`. Заполните `TELEGRAM_USER_IDS`. Для работы в группе также укажите её ID в `TELEGRAM_CHAT_IDS`. Списки ID разделяются запятыми.
-2. Укажите хост GitLab в `GITLAB_HOST` и пути разрешённых проектов через запятую в `GITLAB_PROJECTS`. Сохраните токен с областями `read_api` и `read_repository` в `.local/gitlab-token`.
-3. Укажите HTTPS-адрес Chat Completions API в `REVIEW_API_URL` и имя модели в `REVIEW_MODEL`. Сохраните токен модели в `.local/review-api-token`.
+```sh
+install -m 600 .env.example .env
+mkdir -p -m 700 .local/secrets
+```
+
+Храните значения токенов в отдельных файлах с правами `600`. Compose передаёт `.env` в окружение бота, а файлы токенов монтирует в `/run/secrets/`.
+
+1. Создайте бота через [@BotFather](https://t.me/BotFather). Сохраните токен в `.local/secrets/telegram-token`. Заполните `TELEGRAM_USER_IDS`. Для работы в группе также укажите её ID в `TELEGRAM_CHAT_IDS`. Списки ID разделяются запятыми.
+2. Укажите хост GitLab в `GITLAB_HOST` и пути разрешённых проектов через запятую в `GITLAB_PROJECTS`. Сохраните токен с областями `read_api` и `read_repository` в `.local/secrets/gitlab-token`.
+3. Укажите HTTPS-адрес Chat Completions API в `REVIEW_API_URL` и имя модели в `REVIEW_MODEL`. Сохраните токен модели в `.local/secrets/review-api-token`.
 4. Укажите в `.env` базовый файл и дополнение для ревью.
 
    ```dotenv
@@ -29,14 +36,16 @@ Telegram-бот для ревью GitLab merge requests. Бот проверяе
 
 | Файл | Что подключает |
 | --- | --- |
-| `docker/compose.review.yaml` | Модель ревью и токен из `.local/review-api-token` |
-| `docker/compose.publish.yaml` | Токен публикации из `.local/gitlab-write-token` |
-| `docker/compose.tracker.yaml` | Токен Трекера из `.local/tracker-token` |
-| `docker/compose.dialog.yaml` | Токен диалоговой модели из `.local/dialog-token` |
+| `docker/compose.review.yaml` | Модель ревью и токен из `.local/secrets/review-api-token` |
+| `docker/compose.publish.yaml` | Токен публикации из `.local/secrets/gitlab-write-token` |
+| `docker/compose.tracker.yaml` | Токен Трекера из `.local/secrets/tracker-token` |
+| `docker/compose.dialog.yaml` | Токен диалоговой модели из `.local/secrets/dialog-token` |
 | `docker/compose.config.yaml` | Настройки по проектам из `.local/config.toml` |
 | `docker/compose.ca.yaml` | PEM-пакет сертификатов из `.local/ca-bundle.pem` |
 | `docker/compose.local-data.yaml` | Локальное хранилище в `.local/data/` |
 | `docker/compose.override.yaml` | Локальные переопределения, например прокси. Создаётся из `docker/compose.override.yaml.example` и хранится вне Git. |
+
+При обновлении существующего развёртывания перенесите файлы токенов из `.local/` в `.local/secrets/` с прежними именами. Установите права `700` на каталог и `600` на токены и `.env`. Если локальный override переопределяет `secrets.*.file`, обновите в нём пути на хосте. Имена секретов и пути `/run/secrets/…` в TOML сохраняются. Перед пересозданием контейнера проверьте конфигурацию через `config --quiet`.
 
 ## Движок и публикация
 
@@ -50,11 +59,11 @@ Telegram-бот для ревью GitLab merge requests. Бот проверяе
 | `auto` | Бот публикует автоматически. Требуются PR-Agent и токен записи. |
 | `disabled` | Бот сохраняет результат ревью без публикации в GitLab. |
 
-Для записи создайте отдельный GitLab-токен с областью `api` и правом создавать обсуждения. Сохраните его в `.local/gitlab-write-token` и подключите дополнение публикации. Перед отправкой бот сверяет версию diff и источник задачи. Кнопка «Повторить публикацию» обрабатывает оставшиеся замечания после сбоя.
+Для записи создайте отдельный GitLab-токен с областью `api` и правом создавать обсуждения. Сохраните его в `.local/secrets/gitlab-write-token` и подключите дополнение публикации. Перед отправкой бот сверяет версию diff и источник задачи. Кнопка «Повторить публикацию» обрабатывает оставшиеся замечания после сбоя.
 
 ## Яндекс Трекер
 
-Подключите дополнение Трекера и сохраните OAuth-токен с доступом на чтение задач в `.local/tracker-token`. Укажите один идентификатор организации в `.env`. Для Яндекс 360 используйте `TRACKER_ORG_ID`, для Yandex Identity Hub — `TRACKER_CLOUD_ORG_ID`.
+Подключите дополнение Трекера и сохраните OAuth-токен с доступом на чтение задач в `.local/secrets/tracker-token`. Укажите один идентификатор организации в `.env`. Для Яндекс 360 используйте `TRACKER_ORG_ID`, для Yandex Identity Hub — `TRACKER_CLOUD_ORG_ID`.
 
 Бот ищет ссылку на задачу в описании MR, затем ключ в заголовке и имени исходной ветки. Если не удаётся найти или загрузить подходящую задачу, бот предлагает проверить код без неё или отменить ревью. Чтобы уточнить задачу, добавьте ссылку в описание MR и запустите ревью повторно.
 
@@ -62,7 +71,7 @@ PR-Agent может учитывать JPEG и PNG из задачи и комм
 
 ## Диалог и очередь в Telegram
 
-Подключите дополнение диалога, сохраните токен в `.local/dialog-token` и задайте `DIALOG_API_URL` и `DIALOG_MODEL` либо заполните секцию `[dialog]` в TOML. ID администраторов задаются через `DIALOG_ADMIN_IDS` или `dialog.admin_ids`. Администратор должен входить в список разрешённых пользователей.
+Подключите дополнение диалога, сохраните токен в `.local/secrets/dialog-token` и задайте `DIALOG_API_URL` и `DIALOG_MODEL` либо заполните секцию `[dialog]` в TOML. ID администраторов задаются через `DIALOG_ADMIN_IDS` или `dialog.admin_ids`. Администратор должен входить в список разрешённых пользователей.
 
 Можно спросить «что сейчас проверяется?», запросить статус конкретного MR или попросить «переревьюй !522», чтобы запустить новое ревью той же версии diff. Действия с очередью относятся к текущему чату и доступным проектам. Пользователь может отменить своё ожидающее задание после подтверждения. Администратор также может отменить чужие ожидающие задания, очистить список ожидания или остановить текущее ревью PR-Agent.
 

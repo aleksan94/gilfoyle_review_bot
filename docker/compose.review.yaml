@@ -7,4 +7,4 @@ services:
 
 secrets:
   review_api_token:
-    file: ./.local/review-api-token
+    file: ./.local/secrets/review-api-token

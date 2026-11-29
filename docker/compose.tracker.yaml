@@ -7,4 +7,4 @@ services:
 
 secrets:
   tracker_token:
-    file: ./.local/tracker-token
+    file: ./.local/secrets/tracker-token

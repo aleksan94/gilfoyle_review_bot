@@ -20,6 +20,6 @@ volumes:
 
 secrets:
   telegram_token:
-    file: ./.local/telegram-token
+    file: ./.local/secrets/telegram-token
   gitlab_token:
-    file: ./.local/gitlab-token
+    file: ./.local/secrets/gitlab-token
