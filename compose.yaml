@@ -1,0 +1,22 @@
+services:
+  bot:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_PATH: /data/review-bot.sqlite3
+      TELEGRAM_TOKEN_FILE: ${TELEGRAM_TOKEN_FILE:-/run/secrets/telegram-token}
+      GITLAB_TOKEN_FILE: ${GITLAB_TOKEN_FILE:-/run/secrets/gitlab-token}
+    volumes:
+      - data:/data
+      - type: bind
+        source: ./.local/secrets
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  data:

@@ -1,0 +1,22 @@
+services:
+  bot:
+    # Нужен, если прокси слушает на 127.0.0.1 хоста Docker. Иначе уберите эту строку.
+    network_mode: host
+    environment:
+      # Адреса прокси и список хостов, к которым бот обращается напрямую.
+      HTTP_PROXY: ${BOT_HTTP_PROXY:-}
+      HTTPS_PROXY: ${BOT_HTTPS_PROXY:-}
+      NO_PROXY: ${BOT_NO_PROXY:-localhost,127.0.0.1}
+      # Настройки по проектам. Включите вместе с монтированием config.toml ниже.
+      # BOT_CONFIG_FILE: /etc/review-bot/config.toml
+      # Корпоративный CA для бота, PR-Agent и Git. Включите все четыре переменные
+      # вместе с монтированием ca-bundle.pem ниже.
+      # SSL_CERT_FILE: /etc/review-bot/ca-bundle.pem
+      # REQUESTS_CA_BUNDLE: /etc/review-bot/ca-bundle.pem
+      # CURL_CA_BUNDLE: /etc/review-bot/ca-bundle.pem
+      # GIT_SSL_CAINFO: /etc/review-bot/ca-bundle.pem
+    # volumes:
+    #   # SQLite и Git-кэш в каталоге проекта вместо именованного тома.
+    #   - ./.local/data:/data
+    #   - ./.local/config.toml:/etc/review-bot/config.toml:ro
+    #   - ./.local/ca-bundle.pem:/etc/review-bot/ca-bundle.pem:ro

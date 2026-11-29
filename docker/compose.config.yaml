@@ -1,6 +1,0 @@
-services:
-  bot:
-    environment:
-      BOT_CONFIG_FILE: /etc/review-bot/config.toml
-    volumes:
-      - ./.local/config.toml:/etc/review-bot/config.toml:ro

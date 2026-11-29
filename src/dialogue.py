@@ -101,7 +101,7 @@ def configure_dialogue(config):
     values = config.get("dialog") if config else None
     if values is None and os.getenv("DIALOG_MODEL"):
         values = {"model": os.environ["DIALOG_MODEL"], "url": os.environ["DIALOG_API_URL"],
-                  "token_file": os.environ["DIALOG_TOKEN_FILE"],
+                  "token_file": os.getenv("DIALOG_TOKEN_FILE", "/run/secrets/dialog-token"),
                   "prompt_file": os.getenv("DIALOG_PROMPT_FILE"),
                   "admin_ids": [int(value) for value in os.getenv("DIALOG_ADMIN_IDS", "").split(",") if value.strip()]}
         values.update({name: int(os.environ["DIALOG_" + name.upper()])

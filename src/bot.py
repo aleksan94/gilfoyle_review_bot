@@ -149,11 +149,9 @@ def configure_tracker():
     cloud_org_id = os.getenv("TRACKER_CLOUD_ORG_ID", "").strip()
     if not (token_file or org_id or cloud_org_id):
         return None
-    if not token_file or bool(org_id) == bool(cloud_org_id):
-        raise SystemExit("Set TRACKER_TOKEN_FILE and exactly one Tracker organization ID")
-    token = Path(token_file).read_text().strip()
-    if not token:
-        raise SystemExit("Tracker token is empty")
+    if bool(org_id) == bool(cloud_org_id):
+        raise SystemExit("Set exactly one Tracker organization ID")
+    token = secret(token_file or "/run/secrets/tracker-token")
     include_images = os.getenv("TRACKER_INCLUDE_IMAGES", "true").strip().lower()
     if include_images not in {"true", "false"}:
         raise SystemExit("Set TRACKER_INCLUDE_IMAGES to true or false")
@@ -170,11 +168,9 @@ def configure_reviewer():
     url = urlsplit(endpoint)
     if url.scheme != "https" or not url.hostname or url.username or url.password or url.fragment:
         raise SystemExit("Set REVIEW_API_URL to an HTTPS Chat Completions endpoint")
-    if not model or not token_file:
-        raise SystemExit("Set REVIEW_MODEL and REVIEW_API_TOKEN_FILE")
-    token = Path(token_file).read_text().strip()
-    if not token:
-        raise SystemExit("Review API token is empty")
+    if not model:
+        raise SystemExit("Set REVIEW_MODEL")
+    token = secret(token_file or "/run/secrets/review-api-token")
     return make_reviewer(endpoint, model, token, os.getenv("REVIEW_ENGINE", "pr-agent"), {
         "prompt_file": os.getenv("REVIEW_PROMPT_FILE"),
         "image_model": os.getenv("REVIEW_IMAGE_MODEL"),
@@ -205,7 +201,7 @@ class Project:
 def secret(path):
     value = Path(path).read_text().strip()
     if not value:
-        raise ValueError("Пустой файл секрета.")
+        raise ValueError(f"Пустой файл секрета: {path}")
     return value
 
 
@@ -231,12 +227,15 @@ def configure_projects(root, config=None):
     if not config:
         host = os.environ["GITLAB_HOST"].strip().lower()
         token = secret(os.environ["GITLAB_TOKEN_FILE"])
+        publication = os.getenv("REVIEW_PUBLICATION", "manual")
         write = os.getenv("GITLAB_WRITE_TOKEN_FILE")
+        default_write = Path("/run/secrets/gitlab-write-token")
+        if write is None and (publication == "auto" or (publication == "manual" and default_write.is_file())):
+            write = default_write
         gitlab = GitLab(host, token, write_token=secret(write) if write else None)
         repo = GitRepositoryCache(root, host, token)
         tracker = configure_tracker()
         reviewer = configure_reviewer()
-        publication = os.getenv("REVIEW_PUBLICATION", "manual")
         entries = [Project(host, path.strip(), gitlab, repo, tracker,
                            os.getenv("TRACKER_HOST", "tracker.yandex.ru").lower(),
                            TASK_KEY, reviewer, publication)

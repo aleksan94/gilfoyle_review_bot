@@ -1,7 +1,0 @@
-services:
-  bot:
-    network_mode: host
-    environment:
-      HTTP_PROXY: ${BOT_HTTP_PROXY:-}
-      HTTPS_PROXY: ${BOT_HTTPS_PROXY:-}
-      NO_PROXY: ${BOT_NO_PROXY:-localhost,127.0.0.1}

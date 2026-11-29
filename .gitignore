@@ -1,4 +1,4 @@
 /.local/
 /.env
 __pycache__/
-/docker/compose.override.yaml
+/compose.override.yaml
