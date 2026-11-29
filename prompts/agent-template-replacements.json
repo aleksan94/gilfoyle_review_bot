@@ -1,0 +1,14 @@
+[
+  [
+    "One or two word title for the issue. For example: 'Possible Bug', etc.",
+    "Issue title starting with exactly one severity prefix: [minor], [major], or [critical]. For a finding on a removed line, put [old] immediately after the severity prefix."
+  ],
+  [
+    "issue_header: |\n        Possible Bug",
+    "issue_header: |\n        [major] Ошибка обработки запроса"
+  ],
+  [
+    "issue_header: |\n        ...",
+    "issue_header: |\n        [minor] Ошибка отображения"
+  ]
+]
