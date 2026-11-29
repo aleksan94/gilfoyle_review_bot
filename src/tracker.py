@@ -5,6 +5,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlencode
 from urllib.request import Request, build_opener
 
+from localization import translate
 from gitlab import NoRedirect
 
 
@@ -87,7 +88,7 @@ class Tracker:
                 source_text = description
 
             if mime not in {"image/jpeg", "image/png"} or describe_image is None:
-                reason = "Формат не поддерживается" if mime not in {"image/jpeg", "image/png"} else "Модель для изображений недоступна"
+                reason = translate("attachment.unsupported") if mime not in {"image/jpeg", "image/png"} else translate("attachment.no_model")
             else:
                 reason = self.read_image(path, item, source_text, describe_image, image_deadline)
                 if reason is None:
@@ -104,14 +105,14 @@ class Tracker:
         }
 
     def read_image(self, path, item, source_text, describe_image, deadline):
-        budget_exhausted = "Истекло время обработки изображений"
+        budget_exhausted = translate("attachment.timeout")
         remaining = deadline - monotonic()
         if remaining <= 0:
             return budget_exhausted
         try:
             data = self.download_image(path, item["id"], item["name"], timeout=min(15, remaining))
         except (OSError, ValueError):
-            return budget_exhausted if monotonic() >= deadline else "Не удалось скачать изображение или превышен размер"
+            return budget_exhausted if monotonic() >= deadline else translate("attachment.download_failed")
 
         remaining = deadline - monotonic()
         if remaining <= 0:
@@ -119,7 +120,7 @@ class Tracker:
         try:
             item["text"] = describe_image(data, item["type"], source_text, timeout=min(45, remaining))
         except (OSError, ValueError, KeyError, IndexError, TypeError):
-            return budget_exhausted if monotonic() >= deadline else "Модель не обработала изображение"
+            return budget_exhausted if monotonic() >= deadline else translate("attachment.model_failed")
         return None
 
     def download_image(self, issue_path, attachment_id, name, *, timeout=15):

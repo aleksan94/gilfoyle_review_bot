@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
 from uuid import uuid4
 
+from localization import translate
 from gitlab import NoRedirect
 from process_logs import model_request
 
@@ -83,11 +84,11 @@ def dsml_tool_calls(content):
             while parameter := DSML_PARAMETER.match(parameters):
                 name, is_string, value = parameter.groups()
                 if name in arguments:
-                    raise ReviewError("Модель повторила параметр в текстовом вызове инструмента.")
+                    raise ReviewError(translate("error.tool_duplicate_parameter"))
                 try:
                     arguments[name] = value if is_string == "true" else json.loads(value)
                 except ValueError:
-                    raise ReviewError("Модель вернула некорректный параметр вызова инструмента.") from None
+                    raise ReviewError(translate("error.tool_bad_parameter")) from None
                 parameters = parameters[parameter.end():].strip()
             if parameters:
                 break
@@ -99,7 +100,7 @@ def dsml_tool_calls(content):
             body = body[match.end():].strip()
         if calls and not body:
             return calls
-    raise ReviewError("Модель вернула некорректный текстовый вызов инструмента.")
+    raise ReviewError(translate("error.tool_bad_call"))
 
 
 class ReviewFiles:
@@ -210,17 +211,17 @@ class Reviewer:
                     choice = json.load(response)["choices"][0]
             return choice
         except HTTPError as exc:
-            raise ReviewError(f"API модели вернул HTTP {exc.code}.") from None
+            raise ReviewError(translate("error.model_http", code=exc.code)) from None
         except TimeoutError:
-            raise ReviewError("Истекло время ожидания ответа модели.") from None
+            raise ReviewError(translate("error.model_timeout")) from None
         except URLError as exc:
             if isinstance(exc.reason, TimeoutError):
-                raise ReviewError("Истекло время ожидания ответа модели.") from None
-            raise ReviewError("API модели недоступен.") from None
+                raise ReviewError(translate("error.model_timeout")) from None
+            raise ReviewError(translate("error.model_unavailable")) from None
         except OSError:
-            raise ReviewError("API модели недоступен.") from None
+            raise ReviewError(translate("error.model_unavailable")) from None
         except (ValueError, TypeError, KeyError, IndexError):
-            raise ReviewError("API модели вернул неожиданный ответ.") from None
+            raise ReviewError(translate("error.model_response")) from None
 
     def find_duplicate(self, body, position, candidates):
         prompt = (Path(__file__).resolve().parents[1] / "prompts" / "publication.txt").read_text(encoding="utf-8")
@@ -238,10 +239,10 @@ class Reviewer:
             try:
                 discussion_id = json.loads(choice["message"]["content"])
             except (KeyError, ValueError, TypeError):
-                raise ReviewError("Модель вернула некорректный ответ при проверке дублей.") from None
+                raise ReviewError(translate("error.duplicate_response")) from None
             if discussion_id is None or any(discussion_id == item["id"] for item in candidates):
                 return discussion_id
-        raise ReviewError("Модель вернула неизвестный ID обсуждения при проверке дублей.")
+        raise ReviewError(translate("error.duplicate_unknown_id"))
 
     def review(self, checkout, snapshot, project, diff):
         context = {key: snapshot.get(key) for key in (
@@ -250,7 +251,7 @@ class Reviewer:
         context.update(project=project, diff=diff)
         content = json.dumps(context, ensure_ascii=False)
         if len(content.encode()) > MAX_CONTEXT_BYTES:
-            raise ReviewError("Diff и контекст задачи превышают лимит одного ревью.")
+            raise ReviewError(translate("error.context_too_large"))
         messages = [
             {"role": "system", "content": INSTRUCTIONS},
             {"role": "user", "content": content},
@@ -282,7 +283,7 @@ class Reviewer:
                         logger.info("Review hit the model output limit after %s tool calls; retrying", calls_used)
                         output_tokens = RETRY_OUTPUT_TOKENS
                         continue
-                    raise ReviewError("Модель исчерпала лимит вывода даже после повторного запроса.")
+                    raise ReviewError(translate("error.model_output_limit"))
                 calls = answer.get("tool_calls") or []
                 result = answer.get("content")
                 if reason in {"stop", "tool_calls"} and isinstance(result, str) and DSML in result:
@@ -293,10 +294,10 @@ class Reviewer:
                 if not calls:
                     if reason == "stop" and isinstance(result, str) and result.strip():
                         if not allow_tools:
-                            return f"Достигнут лимит запросов к файлам. Выводы основаны на собранных данных.\n\n{result.strip()}"
+                            return translate("result.file_request_limit", result=result.strip())
                         return result.strip()
                     if reason == "content_filter":
-                        raise ReviewError("API модели остановил ответ фильтром содержимого.")
+                        raise ReviewError(translate("error.model_filter"))
                     if reason == "stop" and output_tokens == INITIAL_OUTPUT_TOKENS:
                         logger.info("Review returned empty final text after %s tool calls; retrying", calls_used)
                         output_tokens = RETRY_OUTPUT_TOKENS
@@ -304,10 +305,10 @@ class Reviewer:
                     logger.warning("Review stopped without final text: finish_reason=%r, tool_calls_used=%s",
                                    reason, calls_used)
                     if reason == "stop":
-                        raise ReviewError("Модель вернула пустой итоговый ответ после повторного запроса.")
-                    raise ReviewError("API модели прервал генерацию до завершения ревью.")
+                        raise ReviewError(translate("error.model_empty"))
+                    raise ReviewError(translate("error.model_interrupted"))
                 if not allow_tools:
-                    raise ReviewError("Модель не завершила ревью после исчерпания лимита запросов к файлам.")
+                    raise ReviewError(translate("error.model_unfinished"))
                 assistant = {"role": "assistant", "content": result, "tool_calls": calls}
                 if isinstance(answer.get("reasoning_content"), str):
                     assistant["reasoning_content"] = answer["reasoning_content"]
@@ -324,4 +325,4 @@ class Reviewer:
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": output})
                     calls_used += 1
         except (KeyError, TypeError, AttributeError):
-            raise ReviewError("API модели вернул неожиданный ответ.") from None
+            raise ReviewError(translate("error.model_response")) from None

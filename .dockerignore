@@ -5,3 +5,5 @@
 !src/*.py
 !prompts/
 !prompts/*.txt
+!locales/
+!locales/*.toml

@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+from localization import translate
 from dialogue import load_prompt
 from process_logs import model_request
 from review import ReviewError, Reviewer
@@ -82,12 +83,12 @@ def assess_requirements(task, batches, incomplete):
         verified = {status: evidence for status, evidence in judgments.items() if status != "unverified"}
         if len(verified) > 1:
             status = "unverified"
-            evidence = "Выводы по частям diff расходятся. " + " / ".join(verified.values())
+            evidence = translate("evidence.conflicting") + " / ".join(verified.values())
         else:
             status, evidence = next(iter((verified or judgments).items()))
             if incomplete and status in ("met", "unmet"):
                 status = "unverified"
-                evidence = "Охват ревью неполный. " + evidence
+                evidence = translate("evidence.partial") + evidence
         assessments.append({"criterion": criterion, "status": status, "evidence": evidence})
     return assessments
 
@@ -132,7 +133,7 @@ def validate_review(raw, metadata, snapshot):
                 or type(total) is not int or type(failed) is not int or not 0 <= failed < total):
             raise ValueError
     except (KeyError, TypeError, ValueError):
-        raise ReviewExportError("PR-Agent вернул некорректный результат или охват.") from None
+        raise ReviewExportError(translate("error.agent_invalid")) from None
 
     diffs = {file["new_path"]: file for file in snapshot["diffs"]}
     omitted = sorted(set(omitted) | {
@@ -257,7 +258,7 @@ class AgentReviewer:
 
     def review(self, gitlab, snapshot, project, *, cancelled=lambda: False):
         if not gitlab.is_current(project, snapshot):
-            raise ReviewError("Версия MR изменилась. Запустите ревью повторно.")
+            raise ReviewError(translate("error.agent_stale"))
         started = monotonic()
         with TemporaryDirectory(prefix="review-agent-") as workdir:
             directory = Path(workdir)
@@ -329,11 +330,11 @@ class AgentReviewer:
                                     logger.info("PR-Agent pid=%d %s", process.pid, event.rstrip())
                                 if cancelled():
                                     logger.info("PR-Agent cancelled: pid=%d", process.pid)
-                                    raise ReviewError("Ревью отменено.")
+                                    raise ReviewError(translate("error.cancelled"))
                                 remaining = deadline - monotonic()
                                 if remaining <= 0:
                                     logger.warning("PR-Agent timed out: pid=%d timeout=%ss", process.pid, self.timeout)
-                                    raise ReviewError("Истекло время ожидания PR-Agent.")
+                                    raise ReviewError(translate("error.agent_timeout"))
                                 try:
                                     process.wait(timeout=min(1, remaining))
                                 except subprocess.TimeoutExpired:
@@ -346,27 +347,27 @@ class AgentReviewer:
                     logger.info("PR-Agent exited: pid=%d exit=%d seconds=%.1f",
                                 process.pid, process.returncode, monotonic() - started)
             except OSError:
-                raise ReviewError("Не удалось запустить PR-Agent.") from None
+                raise ReviewError(translate("error.agent_start")) from None
             if process.returncode or not output.is_file() or not metadata.is_file():
                 with child_log.open("rb") as stream:
                     stream.seek(max(0, child_log.stat().st_size - 65536))
                     tail = stream.read().lower()
                 reason = next((message for markers, message in (
-                    ((b"missing x-opencode-session",), "OpenCode отклонил запрос без заголовка сессии."),
-                    ((b"ratelimiterror",), "API модели ограничил частоту запросов."),
-                    ((b"authenticationerror",), "API отклонил авторизацию."),
-                    ((b"apiconnectionerror",), "Не удалось подключиться к API модели."),
+                    ((b"missing x-opencode-session",), translate("error.model_session")),
+                    ((b"ratelimiterror",), translate("error.model_rate")),
+                    ((b"authenticationerror",), translate("error.model_auth")),
+                    ((b"apiconnectionerror",), translate("error.model_connection")),
                     ((b"litellm.timeout", b"apitimeouterror", b"request timed out"),
-                     "Истекло время ожидания ответа модели."),
+                     translate("error.model_timeout")),
                 ) if any(marker in tail for marker in markers)), None)
                 logger.warning("PR-Agent export failed: exit=%d review_json=%s coverage_json=%s reason=%s",
                                process.returncode, output.is_file(), metadata.is_file(), reason or "unknown")
-                raise ReviewExportError(reason or "PR-Agent не сформировал JSON ревью и охвата.")
+                raise ReviewExportError(reason or translate("error.agent_no_export"))
             try:
                 raw = json.loads(output.read_text())
                 details = json.loads(metadata.read_text())
             except (OSError, ValueError):
-                raise ReviewExportError("Не удалось прочитать JSON PR-Agent.") from None
+                raise ReviewExportError(translate("error.agent_bad_json")) from None
             details["tracker_truncated"] = bool(task and len(content) > ARTIFACT_LIMIT)
             result = validate_review(raw, details, snapshot)
             unknown = sum(finding["severity"] == "unknown" for finding in result["findings"])
@@ -374,7 +375,7 @@ class AgentReviewer:
                 logger.warning("PR-Agent findings without severity: project=%r mr=%s count=%d",
                                project, snapshot["iid"], unknown)
         if not gitlab.is_current(project, snapshot):
-            raise ReviewError("Версия MR изменилась во время ревью. Запустите его повторно.")
+            raise ReviewError(translate("error.agent_stale_during_review"))
         usage = raw.get("usage") or {}
         if not isinstance(usage, dict):
             usage = {}

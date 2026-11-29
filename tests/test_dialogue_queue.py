@@ -22,8 +22,9 @@ class DialogueQueueTest(unittest.TestCase):
                                    self.dialogue, self.projects, self.users, self.chats)
 
     def confirm(self, user):
-        return bot.confirm_queue_action(self.db, 100, -10, user, self.dialogue, self.projects,
-                                        self.users, self.chats)
+        answer, _ = bot.confirm_queue_action(self.db, 100, -10, user, self.dialogue, self.projects,
+                                             self.users, self.chats)
+        return answer
 
     def state(self, job):
         return self.db.execute("SELECT status FROM review_jobs WHERE update_id=?", (job,)).fetchone()[0]

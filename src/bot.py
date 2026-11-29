@@ -20,6 +20,7 @@ from agent_review import AgentReviewer, ReviewExportError
 from dialogue import configure_dialogue, setting
 from git_repository import GitError, GitRepositoryCache
 from gitlab import TASK_KEY, GitLab, find_task_keys
+from localization import messages, translate
 from review import ReviewError, Reviewer
 from tracker import Tracker, TrackerIssueNotFound
 
@@ -101,37 +102,7 @@ def review_request(text, username):
     return text.strip()
 
 
-VOICE = {
-    "rate": ("Даже серверу нужно время подумать.", "Пулемётный режим оставим нагрузочным тестам."),
-    "access": ("Права доступа всё ещё существуют.", "Контроль доступа пережил и этот эксперимент."),
-    "timeout": ("Отвечает с энтузиазмом спящего сервера.", "Ожидание ответа перестало быть продуктивным."),
-    "network": ("У сети сегодня собственные планы.", "Связность опять оказалась предположением."),
-    "auth": ("Сервис решил, что мы недостаточно знакомы.", "На этот раз нас остановили у входа."),
-    "upstream": ("Сервис внёс свой вклад в теорию отказов.", "У удалённой стороны своё понимание слова «работает»."),
-    "format": ("Синтаксис оказался слишком амбициозным требованием.", "Пришло что-то, что API называет ответом."),
-    "storage": ("Даже очередь не пережила встречу с реальностью.", "Хранилище решило взять паузу."),
-    "missing": ("Догадки оставим отделу прогнозирования.", "Дайте мне один конкретный объект для эксперимента."),
-    "duplicate": ("Два запроса не делают из одного MR два.", "Параллельную вселенную пока не открываем."),
-    "status": ("Я заглянул в очередь. Она пережила ещё одну минуту.", "Снимок очереди. Даже у хаоса есть порядок."),
-    "review": ("Посмотрим, что известно про этот MR.", "Сверился с машиной. У неё есть протокол."),
-    "cancellation": ("Энтропия подождёт, пока вы подтвердите.", "Отмена тоже заслуживает проверки."),
-    "callback_error": ("Даже у кнопки есть срок годности.", "Эта кнопка уже отработала своё."),
-    "pending": ("Посмотрим, что нам оставили.", "Начнём с инвентаризации."),
-    "tracker_pending": ("Сверим код с тем, что вообще собирались сделать.", "Попробую восстановить замысел по артефактам."),
-    "git_pending": ("Теперь проверим, переживут ли допущения встречу с кодом.", "Посмотрим, что говорит сам diff."),
-    "publish_pending": ("Замечания отправляются по месту назначения.", "Пора перенести наблюдения туда, где меняют код."),
-    "task_choice": ("У этой истории несколько версий.", "Нужна одна версия событий."),
-    "tracker_failed": ("Трекер решил остаться загадкой.", "Контекст сегодня участвует заочно."),
-    "gitlab_failed": ("GitLab осложнил эксперимент на первом шаге.", "До содержимого MR ещё нужно добраться."),
-    "git_failed": ("Репозиторий решил добавить к ревью отдельный квест.", "Код пока остался за дверью."),
-    "review_failed": ("Ревью наткнулось на дефект в собственном процессе.", "Сегодня проверку не прошёл исполнитель."),
-    "review_export_failed": ("Экспорт оказался отдельной проверкой на выживание.", "Артефакт ревью решил не материализоваться."),
-    "publish_failed": ("GitLab с доставкой пока не договорился.", "У анализа и доставки, как выяснилось, разные судьбы."),
-    "publish_stale": ("Ветка успела переписать историю.", "Код уже сменил версию событий."),
-    "gitlab_loaded": ("Материалы есть. Исполнитель пока теоретический.", "Подготовка прошла. Аналитик в этой схеме отсутствует."),
-    "result": ("Вот что получилось.", "Вот сводка после встречи с реальностью."),
-    "unexpected": ("У системы нашлось своё мнение о запросе.", "Эксперимент дал результат. Просто не тот, который хотелось."),
-}
+VOICE = messages("voice")
 
 
 def voiced(facts, dialogue=None, *, category="result", context=None):
@@ -421,17 +392,17 @@ class StaleReview(RuntimeError):
 def require_current(project, snapshot):
     source_check = {"task_source": lambda mr: saved_task_source(project, mr)} if "task_source" in snapshot else {}
     if not project.gitlab.is_current(project.path, snapshot, **source_check):
-        raise StaleReview("Версия MR или ссылка на задачу изменилась. Запустите ревью заново.")
+        raise StaleReview(translate("review.stale"))
 
 
 def error_message(exc):
     if isinstance(exc, HTTPError):
-        return f"Сервис вернул HTTP {exc.code}."
+        return translate("error.http", code=exc.code)
     if isinstance(exc, (TimeoutError, URLError)):
-        return "Сервис недоступен или истекло время ожидания."
+        return translate("error.unreachable")
     if isinstance(exc, (GitError, ReviewError, StaleReview)):
         return str(exc)
-    return "Не удалось обработать ответ сервиса или прочитать данные."
+    return translate("error.generic")
 
 
 PUBLICATION_MARKER = re.compile(r"<!-- review-bot:[a-f0-9]{32}:\d+ -->\s*$")
@@ -506,9 +477,8 @@ def publish(db, job_id, project, snapshot):
             record(index, recovered[marker])
             continue
         finding = findings[index]
-        level = {"minor": "Мелкое", "major": "Существенное",
-                 "critical": "Критическое", "unknown": "Серьёзность не указана"}[finding["severity"]]
-        body = f"**{level}. {finding['title']}**\n\n{finding['body']}"
+        level = messages("severity")[finding["severity"]]
+        body = translate("report.publication_body", level=level, title=finding["title"], body=finding["body"])
         if finding.get("suggestion") is not None:
             suggestion = finding["suggestion"]
             body += f"\n\n```suggestion:-0+0\n{suggestion}\n```"
@@ -580,7 +550,7 @@ def load_context(project, snapshot):
                 continue
             snapshot["context_reason"] = "load_failed"
             snapshot["context_error"] = (
-                "Трекер отклонил запрос из-за прав доступа."
+                translate("context.access_denied")
                 if isinstance(exc, HTTPError) and exc.code in {401, 403} else error_message(exc)
             )
             break
@@ -591,19 +561,18 @@ def context_prompt(snapshot):
     reason = snapshot.get("context_reason")
     key = snapshot.get("task_key")
     if reason == "unconfigured":
-        return "Яндекс Трекер для этого проекта не настроен. Доступно ревью изменений кода."
+        return translate("context.unconfigured")
     if reason == "missing":
-        text = ("В описании MR нет ссылки на задачу в Яндекс Трекере, "
-                "а в заголовке и имени исходной ветки нет ключа задачи.")
+        text = translate("context.missing")
     elif reason == "ambiguous" or snapshot.get("task_choices"):
         keys = ", ".join(snapshot["task_choices"])
-        text = f"В MR найдено несколько ключей задач Яндекс Трекера ({keys})."
+        text = translate("context.ambiguous", keys=keys)
     elif reason == "not_found":
-        text = f"Яндекс Трекер не нашёл задачу {key}."
+        text = translate("context.not_found", key=key)
     else:
         error = snapshot.get("context_error") or snapshot.get("tracker_error", "")
-        return f"Не удалось загрузить задачу {key} из Яндекс Трекера. {error}"
-    return f"{text} Укажите одну ссылку на нужную задачу в описании MR и запустите ревью заново."
+        return translate("context.load_failed", key=key, error=error)
+    return translate("context.link_required", text=text)
 
 
 CONTEXT_WAIT = ("awaiting_context", "task_choice", "tracker_failed")
@@ -639,17 +608,17 @@ def refresh_context_request(db, project, legacy, job_id, chat, user, snapshot):
 
 def review_provenance(snapshot, tracker_host="tracker.yandex.ru"):
     head = snapshot.get("diff_refs", {}).get("head_sha")
-    text = f"\nSHA проверенной версии {head}." if head else ""
+    text = translate("report.head_sha", head=head) if head else ""
     if task := snapshot.get("task_context"):
         key = task["key"]
         url = snapshot.get("task_url") or f"https://{tracker_host}/{quote(key, safe='')}"
-        return f"{text}\nЗадача {key} · {task['summary']}\n{url}"
-    return f"{text}\nТребования задачи не проверялись."
+        return translate("report.task", text=text, key=key, summary=task['summary'], url=url)
+    return translate("report.requirements_unchecked", text=text)
 
 
 def chartime(started):
     seconds = max(0, int(time.time() - started)) if started else 0
-    return f"{seconds // 60} мин {seconds % 60} с"
+    return translate("queue.elapsed", minutes=seconds // 60, seconds=seconds % 60)
 
 
 def publication_counts(db, job_id):
@@ -666,48 +635,49 @@ def review_summary(snapshot, status, confirmed, duplicates=0):
     critical = any(item["severity"] == "critical" for item in findings)
     unknown = sum(item["severity"] == "unknown" for item in findings)
     if status == "publish_failed":
-        text = f"Анализ сохранён. Опубликовано {confirmed} из {count} замечаний."
+        text = translate("result.publish_failed", confirmed=confirmed, count=count)
     elif status == "publish_stale":
-        text = f"Версия MR или ссылка на задачу изменилась. Опубликовано {confirmed} из {count} замечаний. Запустите ревью повторно."
+        text = translate("result.publish_stale", confirmed=confirmed, count=count)
     elif coverage["partial"]:
-        text = f"⚠️ Ревью частичное. Охват файлов {coverage['files_reviewed']} из {coverage['files_in_snapshot']}."
+        text = translate("result.partial", files_reviewed=coverage["files_reviewed"],
+                         files_in_snapshot=coverage["files_in_snapshot"])
         if coverage["failed_chunks"]:
-            text += f" Сбоев частей: {coverage['failed_chunks']}."
+            text += translate("result.failed_chunks", failed_chunks=coverage['failed_chunks'])
         if coverage["attachments_unavailable"]:
-            text += f" Без содержимого вложений: {len(coverage['attachments_unavailable'])}."
+            text += translate("result.missing_attachments", count=len(coverage['attachments_unavailable']))
             reasons = dict.fromkeys(item["reason"] for item in coverage["attachments_unavailable"] if item.get("reason"))
             if reasons:
                 text += " " + ", ".join(reasons) + "."
         if coverage.get("tracker_unavailable"):
-            text += " Трекер недоступен."
+            text += translate("result.tracker_unavailable")
         if coverage.get("tracker_truncated"):
-            text += " Контекст Трекера усечён."
+            text += translate("result.tracker_truncated")
         if coverage["rejected_findings"]:
-            text += f" Без привязки к diff: {coverage['rejected_findings']}."
+            text += translate("result.unbound_findings", rejected_findings=coverage['rejected_findings'])
     elif result["recommendation"] == "changes_required" or major:
-        verdict = "⛔ Нельзя merge" if critical else "⚠️ Можно merge после исправлений"
-        text = f"{verdict}. Нужны исправления. Существенных замечаний: {major}."
+        verdict = translate("result.merge_blocked") if critical else translate("result.merge_after_fixes")
+        text = translate("result.fixes_required", verdict=verdict, major=major)
     elif result["recommendation"] == "needs_review" or unknown:
-        text = "⚠️ Нужна ручная проверка."
+        text = translate("result.manual_review")
     elif status == "published":
-        text = "✅ Можно merge. Ревью завершено."
+        text = translate("result.published")
     else:
-        text = "✅ Можно merge. Анализ завершён."
+        text = translate("result.analysis_complete")
     if status not in {"publish_failed", "publish_stale"}:
         if coverage["partial"] and result["recommendation"] == "needs_review" and not major:
-            text += " Нужна ручная проверка."
+            text += translate("result.manual_review_detail")
         if status == "published" and count:
-            text += f" Опубликовано {confirmed} из {count} замечаний."
+            text += translate("result.published_count", confirmed=confirmed, count=count)
         if not coverage["partial"] and not count and result["recommendation"] == "no_concerns_found":
-            text += " Существенных замечаний нет. Подозрительно спокойно."
+            text += translate("result.no_findings")
         elif count and not major and not unknown:
-            text += f" Мелких замечаний: {count}. Цивилизация переживёт."
+            text += translate("result.minor_count", count=count)
         if unknown:
-            text += f" Без оценки серьёзности: {unknown}."
+            text += translate("result.unknown_count", unknown=unknown)
     if count:
-        text += f" Всего замечаний по ревью: {count}."
+        text += translate("result.total_count", count=count)
     if duplicates:
-        text += f" Уже есть в МР: {duplicates}."
+        text += translate("result.duplicates", duplicates=duplicates)
     return text
 
 
@@ -716,36 +686,34 @@ REVIEW_RESULT_STATUSES = {"awaiting_publish", "publish_pending", "publish_failed
 
 
 def review_buttons(project, job_id, status):
-    buttons = [[{"text": "Скачать отчёт (.md)", "callback_data": f"report:{job_id}"}]]
+    buttons = [[{"text": translate("button.download_report"), "callback_data": f"report:{job_id}"}]]
     if (project and project.publication == "manual" and project.gitlab.write_token
             and status in {"awaiting_publish", "publish_failed"}):
-        label = "Опубликовать в МР" if status == "awaiting_publish" else "Повторить публикацию"
+        label = translate("button.publish") if status == "awaiting_publish" else translate("button.retry_publish")
         buttons.append([{"text": label, "callback_data": f"publish:{job_id}"}])
     return buttons
 
 
 def review_markdown(snapshot, status, counts, link, iid, tracker_host):
-    lines = [f"# Ревью МР !{iid}", "", f"[Открыть МР]({link})", ""]
+    lines = [translate("report.title", iid=iid), "", translate("report.open_mr", link=link), ""]
     result = snapshot["review"]
     if isinstance(result, str):
         return "\n".join([*lines, result, ""])
     lines.extend([review_summary(snapshot, status, *counts) + review_provenance(snapshot, tracker_host), ""])
     if requirements := result.get("requirements"):
-        statuses = {"met": "✅ Выполнено", "partial": "⚠️ Частично",
-                    "unmet": "❌ Не выполнено", "unverified": "❓ Требует проверки"}
+        statuses = messages("requirement")
 
         def table_cell(value):
             return re.sub(r"([\\|`*_\[\]])", r"\\\1", escape(" ".join(value.split())))
 
-        lines.extend(["## Соответствие требованиям", "",
-                      "| Требование | Статус | Основание |", "| --- | --- | --- |"])
+        lines.extend([translate("report.requirements_title"), "",
+                      translate("report.requirements_columns"), "| --- | --- | --- |"])
         for row in requirements:
             criterion = table_cell(row["criterion"])
             evidence = table_cell(row["evidence"])
             lines.append(f"| {criterion} | {statuses[row['status']]} | {evidence} |")
         lines.append("")
-    levels = {"minor": "Мелкое", "major": "Существенное",
-              "critical": "Критическое", "unknown": "Серьёзность не указана"}
+    levels = messages("severity")
     for index, finding in enumerate(result["findings"], 1):
         position = finding["position"]
         side = "new" if position.get("new_line") is not None else "old"
@@ -753,11 +721,11 @@ def review_markdown(snapshot, status, counts, link, iid, tracker_host):
         end = finding.get("end_line", start)
         location = f"{position[f'{side}_path']}:{start}" + (f"–{end}" if end != start else "")
         if side == "old":
-            location += " (старая версия)"
+            location += translate("report.old_version")
         lines.extend([f"## {index}. {finding['title']}", "",
                       f"{levels[finding['severity']]} · `{location}`", "", finding["body"], ""])
         if finding.get("suggestion") is not None:
-            lines.extend(["Предложение по исправлению", "", "```", finding["suggestion"], "```", ""])
+            lines.extend([translate("report.suggestion"), "", "```", finding["suggestion"], "```", ""])
     return "\n".join(lines)
 
 
@@ -766,8 +734,8 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
     buttons = []
     if status in CONTEXT_WAIT:
         text = context_prompt(snapshot)
-        buttons = [[{"text": "Проверить без задачи", "callback_data": f"code:{job_id}"},
-                    {"text": "Отменить ревью", "callback_data": f"context_cancel:{job_id}"}]]
+        buttons = [[{"text": translate("button.code_only"), "callback_data": f"code:{job_id}"},
+                    {"text": translate("button.cancel_review"), "callback_data": f"context_cancel:{job_id}"}]]
     elif status in {"awaiting_publish", "publish_failed", "publish_stale", "published", "analysis_only"}:
         text = review_summary(snapshot, status, *publication_counts(db, job_id))
         text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru")
@@ -775,26 +743,35 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
             text += f" {error}"
         buttons = review_buttons(project, job_id, status)
     elif status == "review_control":
-        text = "Анализ контрольным Python-клиентом завершён. Результат сохранён."
+        text = translate("result.control_complete")
         text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru")
         buttons = review_buttons(project, job_id, status)
     elif status == "gitlab_loaded":
-        text = "Контекст и рабочая копия сохранены. Исполнитель ревью не настроен."
+        text = translate("result.no_reviewer")
     else:
-        text = error or "Не удалось выполнить задание."
+        text = error or translate("result.job_failed")
     link = project.gitlab.link(project.path, iid) if project else ""
     label = f"MR !{iid}"
     if link and status != "denied":
         buttons.append([{"text": label, "url": link}])
     params = {"reply_markup": {"inline_keyboard": buttons}} if buttons else {}
     category = "access" if status == "denied" else status if status in VOICE else "result"
-    message = voiced(f"{label} · {text} ({chartime(started)})", dialogue, category=category)
+    message = voiced(translate("queue.notice", label=label, text=text, elapsed=chartime(started)),
+                     dialogue, category=category)
     if notify(token, chat, message, **params):
         with db:
             db.execute("UPDATE review_jobs SET notice=0 WHERE update_id=? AND status=?", (job_id, status))
         logger.info("Telegram notice sent: job=%s mr=%s status=%s", job_id, iid, status)
         return True
     return False
+
+
+REVIEW_QUEUE = {
+    "pending": translate("queue.collecting_context"),
+    "tracker_pending": translate("queue.collecting_context"),
+    "git_pending": translate("queue.reviewing_code"),
+    "publish_pending": translate("queue.publishing"),
+}
 
 
 def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stage=False):
@@ -804,13 +781,10 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
     if not permits(project, user, chat, users, chats):
         # Resume older context jobs whose schema did not store a Telegram user.
         if not (user is None and project and status in {"pending", "git_pending"}):
-            save(db, job_id, "denied", snapshot, "Доступ к проекту или чату отозван.", notice=True)
+            save(db, job_id, "denied", snapshot, translate("queue.access_revoked"), notice=True)
             return
-    stages = {"pending": "Собираю контекст", "tracker_pending": "Собираю контекст",
-              "git_pending": "Проверяю код", "publish_pending": "Публикую замечания"}
-    stage = stages[status]
     if first_stage and status != "publish_pending":
-        notify(token, chat, voiced(f"MR !{iid} · Взял в работу.", dialogue, category="pending"))
+        notify(token, chat, voiced(translate("queue.started", iid=iid), dialogue, category="pending"))
     head = (snapshot or {}).get("diff_refs", {}).get("head_sha")
     logger.info("job=%s project=%s mr=%s head=%s stage=%s", job_id, key, iid, head, status)
     begin = time.monotonic()
@@ -835,7 +809,7 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
                 return
             if snapshot.get("confirmed_without_task") and not project.gitlab.is_current(
                     project.path, snapshot, task_source=lambda mr: saved_task_source(project, mr)):
-                raise StaleReview("Версия MR или ссылка на задачу изменилась. Запустите ревью заново.")
+                raise StaleReview(translate("review.stale"))
             with project.repositories.checkout(project.path, iid, snapshot["diff_refs"]) as checkout:
                 logger.info("Git checkout ready: job=%s project=%r mr=%s", job_id, key, iid)
                 if isinstance(project.reviewer, AgentReviewer):
@@ -863,7 +837,7 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
             save(db, job_id, next_status, snapshot, notice=next_status != "publish_pending")
         else:
             if project.publication == "disabled" or not project.gitlab.write_token:
-                raise ReviewError("Публикация для проекта недоступна.")
+                raise ReviewError(translate("result.publication_unavailable"))
             publish(db, job_id, project, snapshot)
             save(db, job_id, "published", snapshot, notice=True)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -877,7 +851,8 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
         else:
             failed = "gitlab_failed"
         error = error_message(exc)
-        save(db, job_id, failed, snapshot, f"{stage}. {error}", notice=True)
+        save(db, job_id, failed, snapshot, translate("error.stage", stage=REVIEW_QUEUE[status], error=error),
+             notice=True)
         logger.warning("job=%s status=%s error_type=%s http_status=%s", job_id, failed, type(exc).__name__,
                        exc.code if isinstance(exc, HTTPError) else "-")
     finally:
@@ -920,16 +895,12 @@ def work_once(db, projects, token, users, chats, dialogue=None):
     return job is not None
 
 
-REVIEW_QUEUE = {"pending": "Собираю контекст", "tracker_pending": "Собираю контекст",
-                "git_pending": "Проверяю код"}
-
-
 def queue_entries(db, projects, user, chat, users, chats):
     rows = db.execute("""SELECT update_id, project, mr_iid, status, started, running, user_id
         FROM review_jobs WHERE chat_id=? AND status IN ('pending','tracker_pending','git_pending')
         ORDER BY update_id""", (chat,))
     return [
-        {"id": job, "project": project, "mr": iid, "stage": REVIEW_QUEUE[status] if running else "В очереди",
+        {"id": job, "project": project, "mr": iid, "stage": REVIEW_QUEUE[status] if running else translate("queue.waiting"),
          "running": bool(running), "code_running": bool(running and status == "git_pending"
                                                         and isinstance(projects[project].reviewer, AgentReviewer)),
          "elapsed": chartime(started), "mine": owner == user}
@@ -950,8 +921,8 @@ def queue_target(target, entries):
     return [entry for entry in entries if mr and entry["project"] == f"{host}/{mr[0]}" and entry["mr"] == mr[1]]
 
 
-USER_QUEUE_LIMIT = "Достигнут ваш лимит одновременных ревью"
-TOTAL_QUEUE_LIMIT = "Общая очередь ревью заполнена"
+USER_QUEUE_LIMIT = translate("queue.user_limit")
+TOTAL_QUEUE_LIMIT = translate("queue.total_limit")
 
 
 def start_dialogue_review(db, update_id, chat, user, target, projects, users, chats, limits,
@@ -960,34 +931,34 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
     if number:
         allowed = [p for p in projects.values() if permits(p, user, chat, users, chats)]
         if len(allowed) != 1:
-            return "Укажите ссылку на MR. По одному номеру проект не определить.", []
+            return translate("queue.project_missing"), []
         project, iid = allowed[0], number[1]
     else:
         host = extract_host(target)
         mr = parse_mr(target, host)
         if not mr:
-            return "Нужна ссылка на MR или его номер.", []
+            return translate("queue.target_missing"), []
         project, iid = projects.get(f"{host}/{mr[0]}"), mr[1]
         if not permits(project, user, chat, users, chats):
-            return "Проект не разрешён для этого чата.", []
+            return translate("queue.project_denied"), []
     legacy = project.path if resolve_project(projects, project.path) is project else None
     if db.execute("SELECT 1 FROM review_jobs WHERE update_id=?", (update_id,)).fetchone():
-        return f"MR !{iid} · В очереди", []
+        return translate("queue.mr_waiting", iid=iid), []
     active = db.execute("""SELECT status, started FROM review_jobs WHERE project IN (?, ?) AND mr_iid=?
         AND status IN ('pending','tracker_pending','git_pending','publish_pending') LIMIT 1""",
                         (project.key, legacy, iid)).fetchone()
     if active:
         if active[1] is not None and (status_only or active[0] in {"pending", "tracker_pending"}):
             status, started = active
-            stage = REVIEW_QUEUE.get(status, "Публикую замечания")
-            return f"MR !{iid} · {stage} ({chartime(started)})", []
-        return f"MR !{iid} · Уже в очереди или обрабатывается.", []
+            stage = REVIEW_QUEUE[status]
+            return translate("queue.active_stage", iid=iid, stage=stage, elapsed=chartime(started)), []
+        return translate("queue.already_active", iid=iid), []
     if status_only:
         waiting = db.execute("""SELECT r.snapshot FROM review_jobs j JOIN gitlab_results r USING(update_id)
             WHERE j.project IN (?, ?) AND j.mr_iid=? AND j.status IN (?, ?, ?)
             ORDER BY j.update_id DESC LIMIT 1""", (project.key, legacy, iid, *CONTEXT_WAIT)).fetchone()
         if waiting:
-            return f"MR !{iid} · Ожидаю решения о ревью без задачи. {context_prompt(json.loads(waiting[0]))}", []
+            return translate("queue.awaiting_context", iid=iid, context=context_prompt(json.loads(waiting[0]))), []
     if not rerun:
         for job, old_chat, status, raw in db.execute("""SELECT j.update_id,j.chat_id,j.status,r.snapshot
             FROM review_jobs j JOIN gitlab_results r USING(update_id)
@@ -1000,45 +971,47 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
                 break
             buttons = review_buttons(project, job, status) if old_chat == chat else []
             if status == "review_control":
-                return (f"MR !{iid} · Результат контрольного ревью уже сохранён."
+                return (translate("queue.control_saved", iid=iid)
                         + review_provenance(snapshot, project.tracker_host), buttons)
             return (f"MR !{iid} · {review_summary(snapshot, status, *publication_counts(db, job))}"
                     + review_provenance(snapshot, project.tracker_host), buttons)
     if status_only:
-        return f"MR !{iid} · Для текущей версии diff результата ревью нет.", []
+        return translate("queue.no_result", iid=iid), []
     queued = enqueue(db, update_id, chat, user, project.key, iid, legacy_project=legacy,
                      user_limit=limits["user_jobs"], total_limit=limits["total_jobs"])
     if queued == "ready":
         return "", []
     if queued == "waiting":
-        return f"MR !{iid} · Поставил в очередь.", []
+        return translate("queue.enqueued", iid=iid), []
     if queued == "user_limit":
-        return (f"MR !{iid} · {USER_QUEUE_LIMIT} ({limits['user_jobs']}). "
-                "В лимит входят задания в работе и в очереди. "
-                "Отправьте MR снова, когда освободится место.", [])
+        return translate("queue.user_limit_detail", iid=iid, message=USER_QUEUE_LIMIT,
+                         limit=limits["user_jobs"]), []
     if queued == "total_limit":
-        return f"MR !{iid} · {TOTAL_QUEUE_LIMIT}. Попробуйте позже.", []
+        return translate("queue.total_limit_detail", iid=iid, message=TOTAL_QUEUE_LIMIT), []
     if queued == "replay":
-        return f"MR !{iid} · В очереди", []
-    return f"MR !{iid} · Уже в очереди или обрабатывается.", []
+        return translate("queue.mr_waiting", iid=iid), []
+    return translate("queue.already_active", iid=iid), []
 
 
 def dialogue_action(db, update_id, chat, user, decision, dialogue, projects, users, chats):
     action, target = decision["action"], decision["target"].strip()
     if action == "reply":
-        return decision["text"].strip()[:3000] or "Что нужно сделать?", []
+        return decision["text"].strip()[:3000] or translate("dialogue.clarify"), []
     if action in {"review", "rerun_review", "review_status"}:
         return start_dialogue_review(db, update_id, chat, user, target, projects, users, chats, dialogue.limits,
                                      rerun=action == "rerun_review", status_only=action == "review_status")
     entries = queue_entries(db, projects, user, chat, users, chats)
     if action == "status":
-        lines = [f"!{e['mr']} · {e['stage']} · {e['elapsed']} · задание {e['id']}" for e in entries[:20]]
+        lines = [
+            translate("queue.entry", mr=entry["mr"], stage=entry["stage"], elapsed=entry["elapsed"], id=entry["id"])
+            for entry in entries[:20]
+        ]
         if len(entries) > 20:
-            lines.append(f"И ещё {len(entries) - 20}.")
-        return "\n".join(lines) or "Очередь этого чата пуста.", []
+            lines.append(translate("queue.more_entries", count=len(entries) - 20))
+        return "\n".join(lines) or translate("queue.empty"), []
     admin = user in dialogue.admins
     if action != "cancel_waiting" and not admin:
-        return "Для этого действия нужны права администратора бота.", []
+        return translate("queue.admin_required"), []
     if action == "stop_current":
         entries = [entry for entry in entries if entry["code_running"]]
         if target:
@@ -1048,26 +1021,26 @@ def dialogue_action(db, update_id, chat, user, decision, dialogue, projects, use
         if action == "cancel_waiting":
             entries = queue_target(target, entries)
             if len(entries) > 1:
-                return "Уточните проект или ID задания.", []
+                return translate("queue.target_ambiguous"), []
     if not entries:
-        return "Подходящих заданий в очереди этого чата нет.", []
+        return translate("queue.no_matching_jobs"), []
     targets = [[entry["id"], action] for entry in entries]
     with db:
         db.execute("INSERT OR REPLACE INTO queue_confirmations VALUES (?, ?, ?, ?, ?)",
                    (update_id, chat, user, time.time() + dialogue.limits["confirmation_seconds"], json.dumps(targets)))
-    prompt = (f"Отменить ожидающие задания этого чата ({len(targets)})?" if action == "clear_queue"
-              else f"Отменить ревью MR !{entries[0]['mr']}?")
-    return prompt, [[{"text": "Подтвердить", "callback_data": f"cancel:{update_id}"}]]
+    prompt = (translate("queue.confirm_clear", count=len(targets)) if action == "clear_queue"
+              else translate("queue.confirm_review", iid=entries[0]['mr']))
+    return prompt, [[{"text": translate("button.confirm"), "callback_data": f"cancel:{update_id}"}]]
 
 
 def confirm_queue_action(db, confirmation, chat, user, dialogue, projects, users, chats):
     if user not in users or (chat != user and chat not in chats):
-        return "Действие недоступно."
+        return translate("queue.action_unavailable"), False
     with db:
         row = db.execute("""DELETE FROM queue_confirmations WHERE id=? AND chat=? AND user=?
             AND expires>=? RETURNING targets""", (confirmation, chat, user, time.time())).fetchone()
         if not row:
-            return "Подтверждение устарело или уже обработано."
+            return translate("queue.confirmation_expired"), False
         entries = {entry["id"]: entry for entry in queue_entries(db, projects, user, chat, users, chats)}
         cancelled = 0
         for job, action in json.loads(row[0]):
@@ -1083,7 +1056,9 @@ def confirm_queue_action(db, confirmation, chat, user, dialogue, projects, users
             cancelled += db.execute("UPDATE review_jobs SET status='cancelled', notice=0 WHERE update_id=?",
                                     (job,)).rowcount
             logger.info("Queue cancellation recorded: job=%s action=%s", job, action)
-    return f"Отменено заданий: {cancelled}." if cancelled else "Эти задания уже сменили статус."
+    if cancelled:
+        return translate("queue.cancelled_count", cancelled=cancelled), True
+    return translate("queue.already_changed"), False
 
 
 def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, projects, users, chats, username):
@@ -1097,7 +1072,7 @@ def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, p
     last_minute = db.execute("SELECT COUNT(*) FROM dialogue_turns WHERE user=? AND created>=?",
                              (user, now - 60)).fetchone()[0]
     if last_minute >= limits["requests_per_minute"]:
-        notify(token, chat, voiced("Слишком много обращений. Попробуйте через минуту.", category="rate"), **links)
+        notify(token, chat, voiced(translate("dialogue.rate_limit"), category="rate"), **links)
         return
     history = db.execute("""SELECT message, answer FROM dialogue_turns WHERE chat=? AND topic=? AND user=?
         AND created>=? ORDER BY update_id DESC LIMIT ?""",
@@ -1125,7 +1100,7 @@ def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, p
                     "status": "status", "reply": "format"}.get(action, "cancellation")
         links_in_message = mr_links(text) if action in {"review", "rerun_review", "review_status"} else []
         if len(links_in_message) > 1:
-            answer, buttons = "Отправьте одну ссылку на MR.", []
+            answer, buttons = translate("dialogue.one_link"), []
             category = "missing"
         else:
             if links_in_message:
@@ -1133,10 +1108,10 @@ def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, p
             answer, buttons = dialogue_action(db, update_id, chat, user, decision, dialogue, projects, users, chats)
     except HTTPError as exc:
         logger.warning("Dialogue request failed: HTTP %s", exc.code)
-        answer, buttons = voiced(f"Сервис вернул HTTP {exc.code}.", category=failure_voice(exc)), []
+        answer, buttons = voiced(translate("error.http", code=exc.code), category=failure_voice(exc)), []
     except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError, AttributeError, sqlite3.Error) as exc:
         logger.warning("Dialogue request failed: %s", type(exc).__name__)
-        answer, buttons = voiced("Не удалось обработать обращение. Попробуйте ещё раз.",
+        answer, buttons = voiced(translate("dialogue.failed"),
                                 category=failure_voice(exc)), []
     else:
         if decision["action"] != "reply":
@@ -1181,7 +1156,7 @@ def handle_message(db, token, message, update_id, username, projects, users, cha
         if dialogue is None and (mentioned or replied):
             links = mr_links(text)
             if len(links) > 1:
-                notify(token, chat_id, voiced("Отправьте одну ссылку на MR.", category="missing"),
+                notify(token, chat_id, voiced(translate("dialogue.one_link"), category="missing"),
                        reply_parameters={"message_id": message["message_id"]})
                 return
             if links:
@@ -1193,20 +1168,20 @@ def handle_message(db, token, message, update_id, username, projects, users, cha
     mr = parse_mr(link, host)
     project = projects.get(f"{host}/{mr[0]}") if mr else None
     if not mr:
-        reply = voiced("Для ревью отправьте ссылку на MR.", category="missing")
+        reply = voiced(translate("dialogue.send_link"), category="missing")
     elif not permits(project, user_id, chat_id, users, chats):
-        reply = voiced("Проект не разрешён для этого чата.", category="access")
+        reply = voiced(translate("queue.project_denied"), category="access")
     else:
         legacy_project = project.path if resolve_project(projects, project.path) is project else None
         queued = enqueue(db, update_id, chat_id, user_id, project.key, mr[1], legacy_project=legacy_project)
         if queued in {"ready", "waiting"}:
             if queued == "ready":
                 return
-            reply = voiced(f"MR !{mr[1]} · Поставил в очередь.", category="pending")
+            reply = voiced(translate("queue.enqueued", iid=mr[1]), category="pending")
         elif queued == "replay":
             return
         else:
-            reply = voiced(f"MR !{mr[1]} · Уже в очереди или обрабатывается.", category="duplicate")
+            reply = voiced(translate("queue.already_active", iid=mr[1]), category="duplicate")
     notify(token, chat_id, reply, reply_parameters={"message_id": message["message_id"]})
 
 
@@ -1224,19 +1199,21 @@ def send_review_report(db, token, query, project, job_id, iid, status, snapshot)
         telegram(token, "sendDocument", document=(f"review-mr-{iid}.md", markdown), **params)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         logger.warning("Review report delivery failed job=%s error=%s", job_id, type(exc).__name__)
-        return "Не удалось отправить отчёт. Попробуйте ещё раз."
-    return "Отчёт отправлен."
+        return translate("report.send_failed")
+    return translate("report.sent")
 
 
 def handle_callback(db, token, query, projects, users, chats, dialogue=None):
-    answer = "Действие уже обработано или недоступно."
+    answer = translate("callback.unavailable")
     context_answer = False
+    completed = False
     clear_context_buttons = None
     match = CALLBACK.fullmatch(query.get("data") or "")
     cancellation = re.fullmatch(r"cancel:([0-9]{1,18})", query.get("data") or "")
     if cancellation and dialogue:
-        answer = confirm_queue_action(db, int(cancellation[1]), query.get("message", {}).get("chat", {}).get("id"),
-                                      query["from"]["id"], dialogue, projects, users, chats)
+        answer, completed = confirm_queue_action(db, int(cancellation[1]),
+                                                 query.get("message", {}).get("chat", {}).get("id"),
+                                                 query["from"]["id"], dialogue, projects, users, chats)
     elif match:
         action, job_id = match.groups()
         row = db.execute("""SELECT j.chat_id, j.project, j.status, r.snapshot, j.user_id, j.mr_iid, j.running
@@ -1270,14 +1247,14 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None):
                         if action in {"code", "context_cancel"} and user == owner:
                             context_answer = True
                             if status == "cancelled":
-                                answer = "Ревью уже отменено."
+                                answer = translate("callback.already_cancelled")
                                 clear_context_buttons = (chat, project, iid)
                             elif status == "git_pending" and snapshot.get("confirmed_without_task"):
-                                answer = ("Ревью без задачи уже выполняется." if running
-                                          else "Ревью без задачи уже в очереди.")
+                                answer = (translate("callback.code_running") if running
+                                          else translate("callback.code_waiting"))
                                 clear_context_buttons = (chat, project, iid)
                             elif snapshot.get("confirmed_without_task"):
-                                answer = "Решение о проверке без задачи уже принято. Запросите статус ревью."
+                                answer = translate("callback.code_confirmed")
                                 clear_context_buttons = (chat, project, iid)
                         if next_status:
                             updated = db.execute("""UPDATE review_jobs SET status=?, user_id=?, notice=0
@@ -1289,19 +1266,19 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None):
                                 db.execute("UPDATE gitlab_results SET snapshot=?, error=NULL WHERE update_id=?",
                                            (json.dumps(snapshot, ensure_ascii=False), job_id))
                                 if next_status == "cancelled":
-                                    answer = "Ревью отменено."
+                                    answer = translate("callback.cancelled")
                                     clear_context_buttons = (chat, project, iid)
                                 elif action == "code":
-                                    answer = "Ревью без задачи поставлено в очередь."
+                                    answer = translate("callback.code_enqueued")
                                     clear_context_buttons = (chat, project, iid)
                                 else:
-                                    answer = "Действие добавлено в очередь."
+                                    answer = translate("callback.action_enqueued")
+                                    completed = True
                             elif action == "code":
-                                answer = "Для этого MR уже обрабатывается запрос. Запросите статус ревью."
+                                answer = translate("callback.mr_busy")
     try:
         response = answer
         if not context_answer:
-            completed = answer.startswith(("Действие добавлено", "Отменено заданий"))
             response = voiced(answer, dialogue if completed else None,
                               category="result" if completed else "callback_error")
             intro, _, facts = response.partition("\n\n")

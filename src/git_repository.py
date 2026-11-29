@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from time import monotonic
 from urllib.parse import quote
 
+from localization import translate
+
 logger = logging.getLogger(__name__)
 
 
@@ -48,12 +50,12 @@ class GitRepositoryCache:
             )
         except subprocess.TimeoutExpired:
             logger.warning("Git operation timed out: command=%s seconds=%.1f", operation, monotonic() - started)
-            raise GitError("Истекло время ожидания Git.") from None
+            raise GitError(translate("error.git_timeout")) from None
         except (OSError, subprocess.CalledProcessError) as exc:
             logger.log(logging.INFO if operation == "cat-file" else logging.WARNING,
                        "Git operation failed: command=%s seconds=%.1f error_type=%s exit=%s",
                        operation, monotonic() - started, type(exc).__name__, getattr(exc, "returncode", "-"))
-            raise GitError("Команда Git завершилась ошибкой.") from None
+            raise GitError(translate("error.git_command")) from None
         logger.info("Git operation completed: command=%s seconds=%.1f", operation, monotonic() - started)
         return result.stdout.strip() if strip else result.stdout
 
@@ -95,7 +97,7 @@ class GitRepositoryCache:
         head = diff_refs["head_sha"]
         base = diff_refs["base_sha"]
         if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (head, base)):
-            raise GitError("GitLab вернул некорректный SHA.")
+            raise GitError(translate("error.git_bad_sha"))
         directory = self.root / hashlib.sha256(f"{self.host}/{project}".encode()).hexdigest()
         repository = directory / "repository.git"
         checkout = directory / "checkout"
@@ -114,17 +116,17 @@ class GitRepositoryCache:
                 try:
                     self.fetch(repository, remote, head)
                 except GitError:
-                    raise GitError("Не удалось получить сохранённый коммит MR из GitLab.") from None
+                    raise GitError(translate("error.git_head_missing")) from None
         if not self.has_commit(repository, base):
             try:
                 self.fetch(repository, remote, base)
             except GitError:
-                raise GitError("Не удалось получить базовый коммит diff из GitLab.") from None
+                raise GitError(translate("error.git_base_missing")) from None
 
         try:
             self.git("-C", repository, "worktree", "add", "--detach", checkout, head)
             if self.git("-C", checkout, "rev-parse", "HEAD") != head:
-                raise GitError("SHA рабочей копии отличается от версии diff.")
+                raise GitError(translate("error.git_checkout_mismatch"))
             yield checkout
         finally:
             self.cleanup(directory)
