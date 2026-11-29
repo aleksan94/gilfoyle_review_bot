@@ -223,7 +223,7 @@ class Reviewer:
             raise ReviewError("API модели вернул неожиданный ответ.") from None
 
     def find_duplicate(self, body, position, candidates):
-        prompt = Path(__file__).with_name("prompts").joinpath("publication.txt").read_text(encoding="utf-8")
+        prompt = (Path(__file__).resolve().parents[1] / "prompts" / "publication.txt").read_text(encoding="utf-8")
         messages = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps({

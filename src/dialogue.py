@@ -27,7 +27,7 @@ LIMITS = {
 
 
 def load_prompt(kind, path=None):
-    prompt = Path(path or Path(__file__).with_name("prompts") / f"{kind}.txt").read_text(encoding="utf-8").strip()
+    prompt = Path(path or Path(__file__).resolve().parents[1] / "prompts" / f"{kind}.txt").read_text(encoding="utf-8").strip()
     if not prompt:
         raise ValueError(f"Пустой промпт {kind}.")
     return prompt
