@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")"
+project_dir=$(pwd -P)
+target=${1:-help}
+
+case "$target:$#" in
+    help:0|help:1|config:1|test:1)
+        set -- --mount "type=bind,source=$project_dir,target=$project_dir,readonly"
+        ;;
+    init:1)
+        set -- --mount "type=bind,source=$project_dir,target=$project_dir"
+        ;;
+    up:1|stop:1|restart:1|ps:1|logs:1)
+        socket=${REVIEW_BOT_DOCKER_SOCKET:-/var/run/docker.sock}
+        set -- --mount "type=bind,source=$project_dir,target=$project_dir,readonly" \
+            --mount "type=bind,source=$socket,target=/var/run/docker.sock" \
+            --group-add "$(stat -c %g "$socket")"
+        ;;
+    *)
+        printf '%s\n' 'Использование: ./review-bot [help|init|up|stop|restart|ps|logs|config|test]' >&2
+        exit 2
+        ;;
+esac
+
+if ! docker image inspect review-bot-tools:local >/dev/null 2>&1; then
+    docker build --tag review-bot-tools:local - < docker/Dockerfile.tools
+fi
+
+exec docker run --rm --user "$(id -u):$(id -g)" \
+    --workdir "$project_dir" --env DOCKER_CONFIG=/tmp/review-bot-docker \
+    --env PYTHONDONTWRITEBYTECODE=1 \
+    "$@" --entrypoint make review-bot-tools:local "$target"
