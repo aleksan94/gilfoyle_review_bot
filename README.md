@@ -5,16 +5,16 @@
 1. Создайте бота через [@BotFather](https://t.me/BotFather). Сохраните токен в `.local/telegram-token`.
 2. Скопируйте `.env.example` в `.env`. Укажите `TELEGRAM_USER_IDS`, `GITLAB_HOST` и `GITLAB_PROJECTS`. Для работы в группе добавьте её ID в `TELEGRAM_CHAT_IDS`. Бот проверяет ID пользователя и группы.
 3. Сохраните токен GitLab с областями `read_api` и `read_repository` в `.local/gitlab-token`.
-4. Укажите в `.env` HTTPS-адрес Chat Completions API (`REVIEW_API_URL`) и модель (`REVIEW_MODEL`). Сохраните токен модели в `.local/review-api-token` и задайте `COMPOSE_FILE=compose.yaml:compose.review.yaml`.
-5. Запустите `docker compose up -d --build`. Отправьте ссылку на MR в личку. В разрешённой группе отправьте `/review@ИмяБота <ссылка>`, ответьте ссылкой на сообщение бота или упомяните `@ИмяБота` в сообщении со ссылкой. Чтобы Telegram доставлял обычные упоминания, бот должен получать все сообщения группы. Для этого можно отключить Privacy Mode в BotFather и заново добавить бота в группу.
+4. Укажите в `.env` HTTPS-адрес Chat Completions API (`REVIEW_API_URL`) и модель (`REVIEW_MODEL`). Сохраните токен модели в `.local/review-api-token` и задайте `COMPOSE_FILE=docker/compose.yaml:docker/compose.review.yaml`.
+5. Запустите `docker compose --project-directory . --env-file .env up -d --build`. Отправьте ссылку на MR в личку. В разрешённой группе отправьте `/review@ИмяБота <ссылка>`, ответьте ссылкой на сообщение бота или упомяните `@ИмяБота` в сообщении со ссылкой. Чтобы Telegram доставлял обычные упоминания, бот должен получать все сообщения группы. Для этого можно отключить Privacy Mode в BotFather и заново добавить бота в группу.
 
-SQLite и Git-кэш хранятся в именованном томе. После перезапуска бот очищает временные рабочие копии и продолжает задания по сохранённому SHA. Логи в `docker compose logs -f bot` связывают ревью и публикацию по `job`.
+SQLite и Git-кэш хранятся в именованном томе. После перезапуска бот очищает временные рабочие копии и продолжает задания по сохранённому SHA. Логи в `docker compose --project-directory . --env-file .env logs -f bot` связывают ревью и публикацию по `job`.
 
 По логам можно следить за очередью с момента постановки задания до уведомления в Telegram. В простое воркер пишет `Queue worker idle` примерно каждые 30 секунд, а во время долгой операции пишет `Queue worker busy` и показывает, сколько она длится. Для запросов к моделям видны начало, длительность и исход. События модели PR-Agent связаны с запуском ревью по `pid`.
 
 ## Публикация замечаний
 
-1. Для тестового проекта оставьте режим `manual`. Создайте отдельный GitLab-токен с областью `api` и ролью, позволяющей создавать обсуждения в проекте. Сохраните его в `.local/gitlab-write-token` и добавьте `compose.publish.yaml` в `COMPOSE_FILE`.
+1. Для тестового проекта оставьте режим `manual`. Создайте отдельный GitLab-токен с областью `api` и ролью, позволяющей создавать обсуждения в проекте. Сохраните его в `.local/gitlab-write-token` и добавьте `docker/compose.publish.yaml` в `COMPOSE_FILE`.
 2. Запустите ревью тестового MR и нажмите «Опубликовать в MR». Бот сверит версию diff и все три SHA. При частичной публикации кнопка «Повторить публикацию» повторяет отправку только неподтверждённых замечаний.
 3. Для проектов, где автоматическая запись согласована, задайте `auto`. Режим `disabled` оставляет результат анализа в SQLite.
 
@@ -22,16 +22,16 @@ PR-Agent получает сохранённый diff и отдельный ко
 
 ## Настройки по проектам и корпоративный CA
 
-Скопируйте `config.toml.example` в `.local/config.toml` и добавьте `compose.config.yaml` в `COMPOSE_FILE`. В конфигурации можно связать проект со своим инстансом GitLab, чатом, Трекером, правилом поиска задачи, моделью и режимом публикации. Подключите Compose-файлы секретов, которые указаны в конфигурации. Для дополнительных подключений определите отдельные секреты Compose и укажите соответствующие пути `/run/secrets/…`.
+Скопируйте `config.toml.example` в `.local/config.toml` и добавьте `docker/compose.config.yaml` в `COMPOSE_FILE`. В конфигурации можно связать проект со своим инстансом GitLab, чатом, Трекером, правилом поиска задачи, моделью и режимом публикации. Подключите Compose-файлы секретов, которые указаны в конфигурации. Для дополнительных подключений определите отдельные секреты Compose и укажите соответствующие пути `/run/secrets/…`.
 
-Если нужен корпоративный CA, сохраните в `.local/ca-bundle.pem` PEM-пакет с публичными и корпоративными корневыми сертификатами, затем добавьте `compose.ca.yaml`. Этот пакет используется для HTTPS-запросов бота, PR-Agent и Git.
+Если нужен корпоративный CA, сохраните в `.local/ca-bundle.pem` PEM-пакет с публичными и корпоративными корневыми сертификатами, затем добавьте `docker/compose.ca.yaml`. Этот пакет используется для HTTPS-запросов бота, PR-Agent и Git.
 
 ## Локальный каталог данных
 
-Чтобы видеть SQLite и Git-кэш в проекте, добавьте `compose.local-data.yaml` в конец `COMPOSE_FILE` в `.env` и запустите `docker compose up -d`. Например, для Трекера и прокси:
+Чтобы хранить SQLite и Git-кэш в каталоге проекта, добавьте `docker/compose.local-data.yaml` в `COMPOSE_FILE` в `.env`. Если подключён локальный override, оставьте его последним. Примените настройки командой `docker compose --project-directory . --env-file .env up -d`. Пример для Трекера и прокси:
 
 ```dotenv
-COMPOSE_FILE=compose.yaml:compose.tracker.yaml:compose.override.yaml:compose.local-data.yaml
+COMPOSE_FILE=docker/compose.yaml:docker/compose.tracker.yaml:docker/compose.local-data.yaml:docker/compose.override.yaml
 ```
 
 SQLite будет в `.local/data/review-bot.sqlite3`, Git-кэш — в `.local/data/git/` после первого ревью. При пустом каталоге бот создаст новую базу. Данные предыдущих запусков останутся в именованном Docker-томе.
@@ -43,16 +43,16 @@ SQLite будет в `.local/data/review-bot.sqlite3`, Git-кэш — в `.local
 3. Добавьте в `.env` список Compose-файлов. Для Трекера:
 
    ```dotenv
-   COMPOSE_FILE=compose.yaml:compose.tracker.yaml
+   COMPOSE_FILE=docker/compose.yaml:docker/compose.tracker.yaml
    ```
 
-   Для Трекера и прокси, если создан локальный `compose.override.yaml`:
+   Для Трекера и прокси, если создан локальный `docker/compose.override.yaml`:
 
    ```dotenv
-   COMPOSE_FILE=compose.yaml:compose.tracker.yaml:compose.override.yaml
+   COMPOSE_FILE=docker/compose.yaml:docker/compose.tracker.yaml:docker/compose.override.yaml
    ```
 
-4. Примените изменения командой `docker compose up -d --build`.
+4. Примените изменения командой `docker compose --project-directory . --env-file .env up -d --build`.
 
 Бот сохраняет название задачи, описание и все страницы комментариев в SQLite вместе со снимком MR. Сначала он ищет ссылку на задачу в описании MR, затем ключ в заголовке и исходной ветке. Если удалось загрузить задачу, ревью запускается сразу.
 
@@ -60,11 +60,11 @@ SQLite будет в `.local/data/review-bot.sqlite3`, Git-кэш — в `.local
 
 В итогах бот указывает SHA и сведения об использованной задаче. Если ревью прошло без её контекста, в итогах появится «Требования задачи не проверялись».
 
-Compose объединяет файлы в порядке перечисления. Последний файл может переопределить параметры из предыдущих. При заданном `COMPOSE_FILE` локальный `compose.override.yaml` подключается только если он указан в списке.
+Compose объединяет файлы в порядке перечисления. Последний файл может переопределить параметры из предыдущих. При заданном `COMPOSE_FILE` локальный `docker/compose.override.yaml` подключается только если он указан в списке.
 
 ## Прокси для Docker
 
-Если прокси доступен на loopback хоста Docker, скопируйте `compose.override.yaml.example` в `compose.override.yaml`. Когда `COMPOSE_FILE` не задан, Compose подхватывает этот файл автоматически. Шаблон использует `network_mode: host` и требует поддержки этого режима со стороны Docker.
+Если прокси доступен на loopback хоста Docker, скопируйте `docker/compose.override.yaml.example` в `docker/compose.override.yaml`. Добавьте `docker/compose.override.yaml` последним в `COMPOSE_FILE`, чтобы применить локальные переопределения. Шаблон использует `network_mode: host` и требует поддержки этого режима со стороны Docker.
 
 В `.env` укажите адрес HTTP-прокси. Например, для проверенной конфигурации с портом 10808:
 
@@ -77,11 +77,11 @@ BOT_NO_PROXY=localhost,127.0.0.1,gitlab.example.com
 
 Если прокси доступен контейнеру по сетевому адресу, удалите `network_mode: host` из локального override и укажите этот адрес в `BOT_HTTPS_PROXY`. Так бот будет работать в стандартной сети Compose.
 
-Примените настройки командой `docker compose up -d`.
+Примените настройки командой `docker compose --project-directory . --env-file .env up -d`.
 
 ## Диалог и очередь в Telegram
 
-Укажите URL Chat Completions и имя лёгкой модели через `DIALOG_API_URL` и `DIALOG_MODEL` в `.env` или через секцию `[dialog]` в TOML. Сохраните её токен в `.local/dialog-token` и добавьте `compose.dialog.yaml` к `COMPOSE_FILE`. ID администраторов задаются в `DIALOG_ADMIN_IDS` через запятую либо в `dialog.admin_ids` массивом чисел. Администратор должен входить в список разрешённых пользователей. Без настройки лёгкой модели бот принимает ссылки в прежнем режиме.
+Укажите URL Chat Completions и имя лёгкой модели через `DIALOG_API_URL` и `DIALOG_MODEL` в `.env` или через секцию `[dialog]` в TOML. Сохраните её токен в `.local/dialog-token` и добавьте `docker/compose.dialog.yaml` к `COMPOSE_FILE`. ID администраторов задаются в `DIALOG_ADMIN_IDS` через запятую либо в `dialog.admin_ids` массивом чисел. Администратор должен входить в список разрешённых пользователей. Без настройки лёгкой модели бот принимает ссылки в прежнем режиме.
 
 В личке можно обратиться напрямую. В группе упомяните бота или ответьте на его сообщение. Для доставки обычных упоминаний Telegram должен передавать боту сообщения группы. Например, можно спросить «что сейчас проверяется?» или «убери !522 из очереди». Статус и отмена относятся к заданиям текущего чата, к проектам которых у пользователя есть доступ. После подтверждения пользователь может отменить своё ожидающее ревью. Администратор может отменить чужое, очистить ожидающие задания чата или остановить текущий процесс PR-Agent. Публикация остаётся отдельным действием.
 
@@ -117,3 +117,14 @@ PR-Agent по умолчанию учитывает JPEG и PNG из задач 
 ```sh
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
+
+## Переход на каталог `docker/`
+
+Выполняйте команды Compose из корня репозитория. В существующем `.env`
+добавьте префикс `docker/` к каждому локальному Compose-файлу в `COMPOSE_FILE`,
+сохранив порядок и значение `COMPOSE_PROJECT_NAME`, если оно задано. Если
+`COMPOSE_FILE` отсутствует, задайте `COMPOSE_FILE=docker/compose.yaml` и
+добавьте используемые дополнения. Переместите локальный
+`compose.override.yaml` в `docker/` и явно включите его в список.
+Перед запуском проверьте конфигурацию командой
+`docker compose --project-directory . --env-file .env config --quiet`.

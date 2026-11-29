@@ -1,5 +1,6 @@
 **
-!Dockerfile
+!docker/
+!docker/Dockerfile
 !src/
 !src/*.py
 !prompts/
