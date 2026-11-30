@@ -307,7 +307,8 @@ def open_queue(path):
         )""")
         columns = {row[1] for row in db.execute("PRAGMA table_info(review_jobs)")}
         for name, kind in (("user_id", "INTEGER"), ("started", "REAL"),
-                           ("notice", "INTEGER NOT NULL DEFAULT 0"), ("running", "INTEGER NOT NULL DEFAULT 0")):
+                           ("notice", "INTEGER NOT NULL DEFAULT 0"), ("running", "INTEGER NOT NULL DEFAULT 0"),
+                           ("publish_message_id", "INTEGER")):
             if name not in columns:
                 db.execute(f"ALTER TABLE review_jobs ADD COLUMN {name} {kind}")
         db.execute("""CREATE TABLE IF NOT EXISTS gitlab_results (
@@ -799,10 +800,32 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
     message = voiced(translate("queue.notice", label=label, text=text, elapsed=chartime(started)),
                      dialogue, category=None if style_context and category == "result" else category,
                      context=style_context)
-    if notify(token, chat, message, **params):
+    publish_message_id = db.execute(
+        "SELECT publish_message_id FROM review_jobs WHERE update_id=?", (job_id,)
+    ).fetchone()[0]
+    if publish_message_id:
+        try:
+            telegram(token, "editMessageText", chat_id=chat, message_id=publish_message_id,
+                     text=message, **params)
+        except HTTPError as exc:
+            description = exc.read().lower() if exc.code == 400 else b""
+            if b"message is not modified" not in description:
+                logger.warning("Telegram result edit failed: job=%s HTTP %s", job_id, exc.code)
+                if b"message to edit not found" not in description and b"message can't be edited" not in description:
+                    return False
+                with db:
+                    db.execute("UPDATE review_jobs SET notice=0 WHERE update_id=? AND status=?", (job_id, status))
+                return False
+        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            logger.warning("Telegram result edit failed: job=%s %s", job_id, type(exc).__name__)
+            return False
+        delivered = True
+    else:
+        delivered = notify(token, chat, message, **params)
+    if delivered:
         with db:
             db.execute("UPDATE review_jobs SET notice=0 WHERE update_id=? AND status=?", (job_id, status))
-        logger.info("Telegram notice sent: job=%s mr=%s status=%s", job_id, iid, status)
+        logger.info("Telegram notice delivered: job=%s mr=%s status=%s", job_id, iid, status)
         return True
     return False
 
@@ -1314,6 +1337,8 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None):
                                     answer = translate("callback.code_enqueued")
                                     clear_context_buttons = (chat, project, iid)
                                 else:
+                                    db.execute("UPDATE review_jobs SET publish_message_id=? WHERE update_id=?",
+                                               (query["message"].get("message_id"), job_id))
                                     answer = translate("callback.action_enqueued")
                                     completed = True
                             elif action == "code":

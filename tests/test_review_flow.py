@@ -325,7 +325,7 @@ class FlowTests(unittest.TestCase):
         saved = snapshot()
         saved["review"] = checked(saved)
         query = {"id": "example", "data": "report:21", "from": {"id": 17},
-                 "message": {"chat": {"id": -10}, "message_thread_id": 8}}
+                 "message": {"chat": {"id": -10}, "message_thread_id": 8, "message_id": 42}}
         with closing(open_queue(":memory:")) as db:
             enqueue(db, 21, -10, 17, key, "7")
             save(db, 21, "awaiting_publish", saved)
@@ -346,6 +346,21 @@ class FlowTests(unittest.TestCase):
             telegram.reset_mock()
             handle_callback(db, "token", query, {key: project}, {18}, {-10})
             self.assertEqual([call.args[1] for call in telegram.call_args_list], ["answerCallbackQuery"])
+            project.publication = "manual"
+            handle_callback(db, "token", {**query, "data": "publish:21"}, {key: project}, {17}, {-10})
+            self.assertEqual(db.execute("SELECT status FROM review_jobs").fetchone(), ("publish_pending",))
+            for status, callbacks in (("publish_failed", ["report:21", "publish:21"]),
+                                      ("published", ["report:21"])):
+                save(db, 21, status, saved, notice=True)
+                telegram.reset_mock()
+                work_once(db, {key: project}, "token", {17}, {-10})
+                telegram.assert_called_once()
+                self.assertEqual(telegram.call_args.args, ("token", "editMessageText"))
+                params = telegram.call_args.kwargs
+                self.assertEqual(params["message_id"], 42)
+                buttons = params["reply_markup"]["inline_keyboard"]
+                self.assertEqual([button[0]["callback_data"] for button in buttons[:-1]], callbacks)
+                self.assertEqual(db.execute("SELECT notice FROM review_jobs").fetchone(), (0,))
 
     @patch("bot.telegram", return_value=True)
     @patch("bot.notify", return_value=True)
