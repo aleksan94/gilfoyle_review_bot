@@ -1,9 +1,11 @@
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -11,7 +13,7 @@ from urllib.error import HTTPError
 from agent_review import AgentReviewer, ReviewExportError, reconcile_findings, screening_reason, validate_review
 from bot import (
     VOICE, StaleReview, context_prompt, enqueue, handle_callback, load_context, make_reviewer, open_queue, permits, publish,
-    review_buttons, review_markdown, review_provenance, review_summary, save, task_status, work_once,
+    review_buttons, review_markdown, review_provenance, review_summary, run_job, save, task_status, work_once,
 )
 from gitlab import GitLab, find_task_keys
 from review import ReviewError, ReviewFiles, Reviewer
@@ -464,6 +466,57 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT status FROM review_jobs").fetchone(), ("published",))
                 self.assertEqual(gitlab.posts, 2)
                 self.assertEqual(db.execute("SELECT notice FROM review_jobs").fetchone(), (0,))
+
+    @patch("bot.notify", return_value=True)
+    def test_publication_finishes_while_review_worker_is_busy(self, notify):
+        gitlab = FakeGitLab()
+        gitlab.fail_second = False
+        key = "gitlab.example.com/group/project"
+        projects = {key: SimpleNamespace(gitlab=gitlab, path="group/project", publication="manual",
+                                         chats={-10}, tracker_host="tracker.yandex.ru", reviewer=None)}
+        saved = snapshot()
+        saved["review"] = checked(saved)
+        review_started = Event()
+        release_review = Event()
+
+        def run_stage(db, job, *args, **kwargs):
+            if job[4] == "8":
+                review_started.set()
+                self.assertTrue(release_review.wait(10))
+                save(db, job[0], "gitlab_loaded", notice=True)
+            else:
+                run_job(db, job, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as executor:
+            db_path = Path(directory) / "queue.sqlite"
+            with closing(open_queue(db_path)) as db:
+                enqueue(db, 20, -10, 17, key, "8")
+                enqueue(db, 21, -10, 17, key, "7")
+                save(db, 21, "publish_pending", saved)
+
+            def cycle(name):
+                with closing(open_queue(db_path)) as db:
+                    return work_once(db, projects, "token", {17}, {-10}, worker_name=name)
+
+            with patch("bot.run_job", side_effect=run_stage):
+                review = executor.submit(cycle, "review")
+                try:
+                    self.assertTrue(review_started.wait(5))
+                    self.assertTrue(cycle("publication"))
+                    with closing(open_queue(db_path)) as db:
+                        self.assertEqual(db.execute(
+                            "SELECT status, running FROM review_jobs ORDER BY update_id"
+                        ).fetchall(), [("pending", 1), ("published", 0)])
+                    self.assertEqual(gitlab.posts, 2)
+                    self.assertEqual(notify.call_count, 1)
+                finally:
+                    release_review.set()
+                self.assertTrue(review.result(timeout=5))
+                self.assertFalse(cycle("review"))
+                self.assertEqual(notify.call_count, 1)
+                self.assertFalse(cycle("publication"))
+                self.assertFalse(cycle("publication"))
+                self.assertEqual(notify.call_count, 2)
 
     def test_tracker_priority_and_project_permissions(self):
         self.assertEqual(find_task_keys("CRM-3", "[задача](https://tracker.example/CRM-1)",

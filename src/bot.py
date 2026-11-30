@@ -1028,30 +1028,37 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
                         len(snapshot["review"]["findings"]) - confirmed - duplicates)
 
 
-def work_once(db, projects, token, users, chats, dialogue=None):
+def work_once(db, projects, token, users, chats, dialogue=None, *, worker_name=None):
     job = db.execute("""SELECT j.update_id, j.chat_id, j.user_id, j.project, j.mr_iid,
             j.status, j.started, r.snapshot
         FROM review_jobs j LEFT JOIN gitlab_results r USING(update_id)
         WHERE j.running=0 AND j.status IN ('pending','tracker_pending','git_pending','publish_pending')
-        ORDER BY j.update_id LIMIT 1""").fetchone()
+            AND (? IS NULL OR (j.status='publish_pending') = (? = 'publication'))
+        ORDER BY j.update_id LIMIT 1""", (worker_name, worker_name)).fetchone()
     if job:
         started = job[6] or time.time()
         with db:
             claimed = db.execute("""UPDATE review_jobs SET started=?, running=1
                 WHERE update_id=? AND status=? AND running=0""", (started, job[0], job[5])).rowcount
         if claimed:
-            logger.info("Queue claimed: job=%s project=%r mr=%s stage=%s", job[0], job[3], job[4], job[5])
+            logger.info("Queue claimed: worker=%s job=%s project=%r mr=%s stage=%s",
+                        worker_name or "combined", job[0], job[3], job[4], job[5])
+            started_at = time.monotonic()
             try:
                 run_job(db, (*job[:6], started, job[7]), projects, token, users, chats, dialogue,
                         first_stage=job[6] is None)
             finally:
                 with db:
                     db.execute("UPDATE review_jobs SET running=0 WHERE update_id=?", (job[0],))
+            logger.info("Queue stage finished: worker=%s job=%s mr=%s stage=%s seconds=%.1f",
+                        worker_name or "combined", job[0], job[4], job[5], time.monotonic() - started_at)
 
+    if worker_name == "review":
+        return job is not None
     notices = db.execute("""SELECT j.update_id, j.chat_id, j.project, j.mr_iid, j.status,
             r.snapshot, r.error, j.started
         FROM review_jobs j JOIN gitlab_results r USING(update_id)
-        WHERE j.notice=1 ORDER BY j.update_id""").fetchall()
+        WHERE j.notice=1 AND j.running=0 ORDER BY j.update_id""").fetchall()
     for job_id, chat, key, iid, status, raw, error, started in notices:
         send_notice(db, token, job_id, chat, resolve_project(projects, key), iid,
                     status, json.loads(raw) if raw else None, error, started, dialogue)
@@ -1514,36 +1521,40 @@ async def poll(db_path, token, projects, users, chats, dialogue=None):
                 heartbeat_at = now + 60
 
 
-def open_work_once(db_path, projects, token, users, chats, dialogue=None):
+def open_work_once(db_path, projects, token, users, chats, dialogue, worker_name):
     with closing(open_queue(db_path)) as db:
-        return work_once(db, projects, token, users, chats, dialogue)
+        return work_once(db, projects, token, users, chats, dialogue, worker_name=worker_name)
 
 
-async def worker(db_path, projects, token, users, chats, dialogue=None):
-    logger.info("Queue worker started: idle_poll_seconds=2 heartbeat_seconds=%s", HEARTBEAT_SECONDS)
+async def worker(db_path, projects, token, users, chats, dialogue, worker_name):
+    logger.info("Queue worker started: worker=%s idle_poll_seconds=2 heartbeat_seconds=%s",
+                worker_name, HEARTBEAT_SECONDS)
     heartbeat_at = float("-inf")
     while True:
         started = time.monotonic()
-        cycle = asyncio.create_task(asyncio.to_thread(open_work_once, db_path, projects, token, users, chats, dialogue))
+        cycle = asyncio.create_task(asyncio.to_thread(
+            open_work_once, db_path, projects, token, users, chats, dialogue, worker_name
+        ))
         try:
             while not cycle.done():
                 done, _ = await asyncio.wait({cycle}, timeout=HEARTBEAT_SECONDS)
                 if not done:
-                    logger.info("Queue worker busy: cycle_seconds=%.1f", time.monotonic() - started)
+                    logger.info("Queue worker busy: worker=%s cycle_seconds=%.1f",
+                                worker_name, time.monotonic() - started)
             worked = cycle.result()
         except asyncio.CancelledError:
             cycle.cancel()
-            logger.info("Queue worker shutdown requested")
+            logger.info("Queue worker shutdown requested: worker=%s", worker_name)
             raise
         except Exception as exc:
-            logger.error("Queue worker stopped: error_type=%s", type(exc).__name__)
+            logger.error("Queue worker stopped: worker=%s error_type=%s", worker_name, type(exc).__name__)
             raise
         if worked:
             heartbeat_at = float("-inf")
         else:
             now = time.monotonic()
             if now >= heartbeat_at:
-                logger.info("Queue worker idle: no runnable jobs")
+                logger.info("Queue worker idle: worker=%s", worker_name)
                 heartbeat_at = now + HEARTBEAT_SECONDS
             await asyncio.sleep(2)
 
@@ -1575,7 +1586,8 @@ async def main():
                 "toml" if config else "env", len(projects), len(users), len(chats), recovered, dialogue is not None)
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(poll(db_path, token, projects, users, chats, dialogue))
-        tasks.create_task(worker(db_path, projects, token, users, chats, dialogue))
+        tasks.create_task(worker(db_path, projects, token, users, chats, dialogue, "review"))
+        tasks.create_task(worker(db_path, projects, token, users, chats, dialogue, "publication"))
 
 
 if __name__ == "__main__":
