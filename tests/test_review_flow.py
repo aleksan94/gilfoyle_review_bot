@@ -6,12 +6,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-from agent_review import ReviewExportError, validate_review
+from agent_review import AgentReviewer, ReviewExportError, reconcile_findings, screening_reason, validate_review
 from bot import (
     StaleReview, context_prompt, enqueue, handle_callback, load_context, open_queue, permits, publish,
     review_buttons, review_markdown, review_provenance, review_summary, save, task_status, work_once,
 )
 from gitlab import GitLab, find_task_keys
+from review import ReviewError
 from tracker import Tracker, TrackerIssueNotFound
 
 
@@ -404,6 +405,122 @@ class FlowTests(unittest.TestCase):
         saved["review"] = checked(saved, raw=raw)
         self.assertIn("Анализ завершён", review_summary(saved, "analysis_only", 0))
         self.assertIn("Ревью завершено", review_summary(saved, "published", 0))
+
+
+class ReviewRoutingTest(unittest.TestCase):
+    def setUp(self):
+        self.reviewer = AgentReviewer("https://example.com/v1/chat/completions", "flash", "test",
+                                      deep_model="glm")
+        self.gitlab = Mock()
+        self.stages = Mock()
+        self.saved = snapshot()
+        self.patch = patch.object(self.reviewer, "_review_once")
+        self.once = self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def review(self, **kwargs):
+        return self.reviewer.review(self.gitlab, self.saved, "group/project", on_stage=self.stages, **kwargs)
+
+    def result(self, reason=None, *, partial=False):
+        result = {"usage": {}, "requests": 1, "coverage": {"partial": partial},
+                  "requirements": [], "findings": []}
+        if reason:
+            result["screening_reason"] = reason
+        return result
+
+    def models(self):
+        return [call.args[3] for call in self.once.call_args_list]
+
+    def test_uses_screening_result_for_simple_mr(self):
+        self.once.return_value = self.result("simple")
+        result = self.review()
+        self.assertEqual(self.models(), ["flash"])
+        self.assertEqual(result["route"]["reason"], "simple")
+        self.stages.assert_called_once_with("screening", None)
+
+    def test_routes_renamed_migration_directly(self):
+        self.saved["diffs"][0]["old_path"] = "database/migrations/old.php"
+        self.once.return_value = self.result()
+        result = self.review()
+        self.assertEqual(self.models(), ["glm"])
+        self.assertEqual(result["route"]["reason"], "sensitive_path")
+        self.stages.assert_called_once_with("deep", "sensitive_path")
+
+    def test_escalates_complexity_partial_coverage_and_failed_screening(self):
+        for first, reason in [
+            (self.result("business_logic"), "business_logic"),
+            (self.result("simple", partial=True), "partial"),
+            (ReviewExportError("timeout"), "screening_failed"),
+        ]:
+            with self.subTest(reason=reason):
+                self.once.reset_mock()
+                deep = self.result()
+                self.once.side_effect = [first, deep]
+                result = self.review()
+                self.assertIs(result, deep)
+                self.assertEqual(self.models(), ["flash", "glm"])
+                self.assertEqual(result["route"]["reason"], reason)
+                self.assertEqual(result["route"]["passes"][0].get("failed", False),
+                                 reason == "screening_failed")
+                self.stages.assert_called_with("deep", reason)
+
+    def test_does_not_start_deep_review_after_cancellation(self):
+        self.once.return_value = self.result("cross_module")
+        with self.assertRaises(ReviewError):
+            self.review(cancelled=Mock(side_effect=[False, True]))
+        self.assertEqual(self.models(), ["flash"])
+
+    def test_report_displays_both_models_and_escalation_reason(self):
+        first = self.result("business_logic")
+        deep = checked(self.saved)
+        deep.update(usage={}, requests=1)
+        self.once.side_effect = [first, deep]
+        self.saved["review"] = self.review()
+        report = review_markdown(self.saved, "analysis_only", (0, 0), "https://example.com/mr/7", 7, "tracker.test")
+        self.assertIn("Первичное ревью · flash", report)
+        self.assertIn("Углублённое ревью · glm", report)
+        self.assertIn("сложная бизнес-логика", report)
+
+    def test_reconciles_first_pass_findings_and_keeps_new_findings(self):
+        deep = checked(self.saved)
+        candidates = [dict(deep["findings"][0], title=title)
+                      for title in ("Confirmed", "Rejected", "Conflicting", "Missing")]
+        original = list(deep["findings"])
+        deep["recommendation"] = "no_concerns_found"
+        deep["screening_audit"] = reconcile_findings(deep, candidates, [
+            [{"id": 1, "status": "confirmed", "evidence": "Visible branch"},
+             {"id": 2, "status": "rejected", "evidence": "Covered by guard"},
+             {"id": 3, "status": "confirmed", "evidence": "Visible branch"}],
+            [{"id": 3, "status": "rejected", "evidence": "Covered by guard"},
+             {"id": 4, "status": "confirmed", "evidence": ""}],
+        ])
+        self.assertEqual(deep["findings"], [*original, candidates[0]])
+        self.assertEqual(deep["recommendation"], "needs_review")
+        self.assertEqual([row["status"] for row in deep["screening_audit"]],
+                         ["confirmed", "rejected", "unverified", "unverified"])
+        self.saved["review"] = deep
+        report = review_markdown(self.saved, "analysis_only", (0, 0), "https://example.com/mr/7", 7, "tracker.test")
+        self.assertIn("Отклонено", report)
+        self.assertIn("Covered by guard", report)
+        self.assertIn("### Missing", report)
+
+    def test_does_not_confirm_a_finding_in_a_clipped_file(self):
+        deep = checked(self.saved)
+        candidate = deep["findings"][0]
+        original = list(deep["findings"])
+        deep["coverage"]["clipped"] = [candidate["position"]["new_path"]]
+        audit = reconcile_findings(deep, [candidate], [
+            [{"id": 1, "status": "confirmed", "evidence": "Visible branch"}],
+        ])
+        self.assertEqual(audit[0]["status"], "unverified")
+        self.assertEqual(deep["findings"], original)
+
+    def test_requires_a_valid_decision_from_every_chunk(self):
+        raw = {"review": {"screening_reason": "simple"}}
+        self.assertEqual(screening_reason(raw, {"total_chunks": 2, "screening_batches": ["simple", "cross_module"]}),
+                         "cross_module")
+        self.assertEqual(screening_reason(raw, {"total_chunks": 2, "screening_batches": ["simple", None]}),
+                         "invalid_screening")
 
 
 if __name__ == "__main__":

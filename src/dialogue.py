@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+from localization import translate
 from process_logs import model_request
 from prompt_loader import load_prompt
 
@@ -30,7 +31,7 @@ LIMITS = {
 def setting(values, name, default, low, high):
     value = values.get(name, default)
     if type(value) is not int or not low <= value <= high:
-        raise ValueError(f"{name}: допустимо целое число от {low} до {high}.")
+        raise ValueError(translate("error.setting_range", name=name, low=low, high=high))
     return value
 
 
@@ -42,12 +43,12 @@ class Dialogue:
         endpoint = urlsplit(self.url)
         if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username or endpoint.password
                 or endpoint.query or endpoint.fragment or not endpoint.path.endswith("/chat/completions")):
-            raise ValueError("dialog.url: укажите HTTPS endpoint Chat Completions.")
+            raise ValueError(translate("error.dialog_endpoint"))
         self.model = values["model"]
         self.opencode = endpoint.hostname == "opencode.ai"
         self.token = Path(values["token_file"]).read_text().strip()
         if not self.model or not self.token:
-            raise ValueError("Укажите модель и токен диалога.")
+            raise ValueError(translate("error.dialog_credentials"))
         self.prompt = load_prompt("dialog", values.get("prompt_file"))
 
     def request(self, instructions, context, timeout, *, operation="dialogue"):

@@ -1,5 +1,7 @@
 from pathlib import Path
 
+from localization import translate
+
 
 PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
 
@@ -9,5 +11,5 @@ def load_prompt(kind, path=None, *, strip=True):
     prompt = prompt_path.read_text(encoding="utf-8")
     trimmed = prompt.strip()
     if not trimmed:
-        raise ValueError(f"Пустой промпт {kind}: {prompt_path}")
+        raise ValueError(translate("error.empty_prompt", kind=kind, prompt_path=prompt_path))
     return trimmed if strip else prompt

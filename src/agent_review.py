@@ -24,6 +24,35 @@ RECOMMENDATIONS = {"no_concerns_found", "needs_review", "changes_required"}
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 HEADER = re.compile(r"^\[(minor|major|critical)\]\s*(?:\[(old)\]\s*)?(.+)$", re.I)
 logger = logging.getLogger(__name__)
+SCREENING_REASONS = {"simple", "business_logic", "cross_module", "missing_context"}
+RISKY_PATH = re.compile(
+    r"(?:^|/)(?:migrations?|policies|permissions?|auth|jobs|queues?|transactions?|routes|"
+    r"contracts?|payments?|integrations?)(?:/|\.|$)|(?:^|/)(?:openapi|swagger)(?:\.|/|$)", re.I,
+)
+
+
+def direct_review_reason(snapshot):
+    diffs = snapshot["diffs"]
+    if snapshot["incomplete"] or not diffs or any(not file["diff"] for file in diffs):
+        return "partial"
+    if any(RISKY_PATH.search(file[key]) for file in diffs for key in ("old_path", "new_path")):
+        return "sensitive_path"
+    if len(diffs) > 10 or sum(len(file["diff"].encode()) for file in diffs) > 30_000:
+        return "large_diff"
+    lines = (changed_lines(file["diff"]) for file in diffs)
+    if sum(len(old) + len(new) for old, new in lines) > 200:
+        return "large_diff"
+    return None
+
+
+def screening_reason(raw, details):
+    decisions = (details.get("screening_batches") if details["total_chunks"] > 1
+                 else [raw["review"].get("screening_reason")])
+    if (not isinstance(decisions, list) or len(decisions) != details["total_chunks"]
+            or any(not isinstance(value, str) or value not in SCREENING_REASONS for value in decisions)):
+        return "invalid_screening"
+    return next((value for value in decisions if value != "simple"), "simple")
+
 
 class ReviewExportError(ReviewError):
     pass
@@ -192,14 +221,49 @@ def validate_review(raw, metadata, snapshot):
     return result
 
 
+def reconcile_findings(result, candidates, batches):
+    decisions = {}
+    for batch in batches:
+        if not isinstance(batch, list):
+            continue
+        for row in batch:
+            if not isinstance(row, dict):
+                continue
+            index, status, evidence = (row.get(key) for key in ("id", "status", "evidence"))
+            if (type(index) is int and 1 <= index <= len(candidates)
+                    and status in ("confirmed", "rejected") and isinstance(evidence, str) and evidence.strip()):
+                decisions.setdefault(index, {}).setdefault(status, evidence.strip())
+
+    coverage = result["coverage"]
+    excluded = set(coverage["omitted"]) | set(coverage["clipped"])
+    audit = []
+    for index, finding in enumerate(candidates, 1):
+        judgments = decisions.get(index, {})
+        status, evidence = "unverified", translate("routing.no_decision")
+        if finding["position"]["new_path"] in excluded:
+            evidence = translate("routing.uncovered_finding")
+        elif len(judgments) > 1:
+            evidence = translate("evidence.conflicting") + " / ".join(judgments.values())
+        elif judgments:
+            status, evidence = next(iter(judgments.items()))
+        if status == "confirmed":
+            result["findings"].append(finding)
+        audit.append({"finding": finding, "status": status, "evidence": evidence})
+
+    if result["recommendation"] == "no_concerns_found" and any(row["status"] != "rejected" for row in audit):
+        result["recommendation"] = "needs_review"
+    return audit
+
+
 class AgentReviewer:
-    def __init__(self, endpoint, model, token, *, prompt_file=None, timeout=900, ai_timeout=180, retries=1, image_model=None):
+    def __init__(self, endpoint, model, token, *, prompt_file=None, timeout=900, ai_timeout=180, retries=1, image_model=None, deep_model=None):
         self.instructions = load_prompt("review", prompt_file) + "\n\n" + load_prompt("agent-review-format")
         self.timeout = timeout
         self.ai_timeout = ai_timeout
         self.retries = retries
         self.endpoint = endpoint
         self.model = model
+        self.deep_model = deep_model
         self.token = token
         self.image_model = image_model or model
         self.publication_reviewer = Reviewer(endpoint, model, token)
@@ -230,7 +294,58 @@ class AgentReviewer:
                 raise ValueError("Empty image description")
         return text.strip()[:3000]
 
-    def review(self, gitlab, snapshot, project, *, cancelled=lambda: False):
+    def review(self, gitlab, snapshot, project, *, cancelled=lambda: False,
+               on_stage=lambda stage, reason: None, job_id=None):
+        if not self.deep_model:
+            return self._review_once(gitlab, snapshot, project, self.model, cancelled=cancelled, job_id=job_id)
+
+        passes = []
+        candidates = []
+
+        def run(stage, model, reason, *, screening=False):
+            if cancelled():
+                raise ReviewError(translate("error.cancelled"))
+            on_stage(stage, reason)
+            logger.info("job=%s review_stage=%s model=%s reason=%s", job_id, stage, model, reason or "-")
+            started = monotonic()
+            entry = {"model": model, "stage": stage}
+            passes.append(entry)
+            try:
+                result = self._review_once(gitlab, snapshot, project, model, cancelled=cancelled,
+                                           screening=screening, reason=reason, candidates=candidates, job_id=job_id)
+            except ReviewExportError:
+                entry["failed"] = True
+                raise
+            finally:
+                entry["seconds"] = round(monotonic() - started, 1)
+            entry["usage"] = result["usage"]
+            entry["coverage"] = result["coverage"]
+            entry["requests"] = result["requests"]
+            return result
+
+        reason = direct_review_reason(snapshot)
+        if reason is None:
+            try:
+                result = run("screening", self.model, None, screening=True)
+            except ReviewExportError:
+                reason = "screening_failed"
+            else:
+                decision = result.pop("screening_reason")
+                candidates = result["findings"]
+                if result["coverage"]["partial"]:
+                    reason = "partial"
+                elif decision == "simple" and any(row["status"] == "unverified" for row in result["requirements"]):
+                    reason = "missing_context"
+                else:
+                    reason = decision
+
+        if reason != "simple":
+            result = run("deep", self.deep_model, reason)
+        result["route"] = {"reason": reason, "passes": passes}
+        return result
+
+    def _review_once(self, gitlab, snapshot, project, model, *, cancelled, screening=False,
+                     reason=None, candidates=(), job_id=None):
         if not gitlab.is_current(project, snapshot):
             raise ReviewError(translate("error.agent_stale"))
         started = monotonic()
@@ -244,16 +359,33 @@ class AgentReviewer:
                      "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
                      "ALL_PROXY", "all_proxy")
             env = {name: os.environ[name] for name in names if name in os.environ}
+            instructions = self.instructions
+            if reason:
+                instructions += "\n\n" + load_prompt("agent-deep-review").format(reason=translate(f"routing.{reason}"))
+            if candidates:
+                candidate_file = directory / "screening-findings.json"
+                records = []
+                for index, finding in enumerate(candidates, 1):
+                    position = finding["position"]
+                    side = "old" if "old_line" in position else "new"
+                    records.append({
+                        "id": index, "side": side, "path": position[f"{side}_path"],
+                        "start": position[f"{side}_line"], "end": finding["end_line"],
+                        "severity": finding["severity"], "title": finding["title"], "body": finding["body"],
+                    })
+                candidate_file.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+                env["REVIEW_BOT_SCREENING_FINDINGS"] = str(candidate_file)
             env.update({
+                "REVIEW_BOT_SCREENING": "1" if screening else "0",
                 "HOME": workdir, "LITELLM_LOCAL_MODEL_COST_MAP": "True",
                 "CONFIG__GIT_PROVIDER": "gitlab", "CONFIG__PUBLISH_OUTPUT": "false",
                 "CONFIG__USE_REPO_SETTINGS_FILE": "false", "CONFIG__PROPAGATE_TOOL_ERRORS": "true",
                 "CONFIG__REPO_CONTEXT_FILES": "[]", "PR_REVIEWER__REQUIRE_TICKET_ANALYSIS_REVIEW": "false",
                 "PR_REVIEWER__ENABLE_LARGE_PR_CHUNKING": "true",
-                "CONFIG__MODEL": "openai/" + self.model, "CONFIG__FALLBACK_MODELS": "[]",
+                "CONFIG__MODEL": "openai/" + model, "CONFIG__FALLBACK_MODELS": "[]",
                 "CONFIG__CUSTOM_MODEL_MAX_TOKENS": "96000", "CONFIG__NUM_RETRIES": str(self.retries),
                 "CONFIG__AI_TIMEOUT": str(self.ai_timeout), "PR_REVIEWER__REQUIRE_MERGE_RECOMMENDATION": "true",
-                "PR_REVIEWER__EXTRA_INSTRUCTIONS": self.instructions,
+                "PR_REVIEWER__EXTRA_INSTRUCTIONS": instructions,
                 "GITLAB__URL": gitlab.base_url.removesuffix("/api/v4"), "GITLAB__AUTH_TYPE": "private_token",
                 "GITLAB__PERSONAL_ACCESS_TOKEN": gitlab.token, "OPENAI__KEY": self.token,
                 "OPENAI__API_BASE": self.endpoint.removesuffix("/chat/completions"),
@@ -276,8 +408,8 @@ class AgentReviewer:
                     "ARTIFACTS__ARTIFACT_LABEL": load_prompt("tracker-artifact-label"),
                     "ARTIFACTS__ARTIFACT_INSTRUCTIONS": load_prompt("agent-requirements", strip=False),
                 })
-            logger.info("engine=PR-Agent version=%s model=%s diff_bytes=%s tracker_bytes=%s",
-                        VERSION, self.model, source.stat().st_size,
+            logger.info("job=%s engine=PR-Agent version=%s model=%s diff_bytes=%s tracker_bytes=%s",
+                        job_id, VERSION, model, source.stat().st_size,
                         artifact.stat().st_size if task else 0)
             try:
                 child_log = directory / "runner.log"
@@ -298,21 +430,21 @@ class AgentReviewer:
                         try:
                             while process.poll() is None:
                                 for event in progress:
-                                    logger.info("PR-Agent pid=%d %s", process.pid, event.rstrip())
+                                    logger.info("job=%s PR-Agent pid=%d %s", job_id, process.pid, event.rstrip())
                                 if cancelled():
                                     logger.info("PR-Agent cancelled: pid=%d", process.pid)
                                     raise ReviewError(translate("error.cancelled"))
                                 remaining = deadline - monotonic()
                                 if remaining <= 0:
                                     logger.warning("PR-Agent timed out: pid=%d timeout=%ss", process.pid, self.timeout)
-                                    raise ReviewError(translate("error.agent_timeout"))
+                                    raise ReviewExportError(translate("error.agent_timeout"))
                                 try:
                                     process.wait(timeout=min(1, remaining))
                                 except subprocess.TimeoutExpired:
                                     continue
                         finally:
                             for event in progress:
-                                logger.info("PR-Agent pid=%d %s", process.pid, event.rstrip())
+                                logger.info("job=%s PR-Agent pid=%d %s", job_id, process.pid, event.rstrip())
                             if process.poll() is None:
                                 process.kill()
                     logger.info("PR-Agent exited: pid=%d exit=%d seconds=%.1f",
@@ -341,6 +473,12 @@ class AgentReviewer:
                 raise ReviewExportError(translate("error.agent_bad_json")) from None
             details["tracker_truncated"] = bool(task and len(content) > ARTIFACT_LIMIT)
             result = validate_review(raw, details, snapshot)
+            if candidates:
+                batches = (details.get("finding_decision_batches", []) if details["total_chunks"] > 1
+                           else [raw["review"].get("screening_findings")])
+                result["screening_audit"] = reconcile_findings(result, candidates, batches)
+            if screening:
+                result["screening_reason"] = screening_reason(raw, details)
             unknown = sum(finding["severity"] == "unknown" for finding in result["findings"])
             if unknown:
                 logger.warning("PR-Agent findings without severity: project=%r mr=%s count=%d",
@@ -353,7 +491,8 @@ class AgentReviewer:
         metrics = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
                    if type(usage.get(key)) is int}
         result["usage"] = metrics
-        logger.info("PR-Agent seconds=%.1f requests=%s usage=%s failed_chunks=%s files_reviewed=%s",
-                    monotonic() - started, details.get("successful_requests"), metrics,
+        result["requests"] = details.get("successful_requests")
+        logger.info("job=%s PR-Agent model=%s seconds=%.1f requests=%s usage=%s failed_chunks=%s files_reviewed=%s",
+                    job_id, model, monotonic() - started, result["requests"], metrics,
                     result["coverage"]["failed_chunks"], result["coverage"]["files_reviewed"])
         return result

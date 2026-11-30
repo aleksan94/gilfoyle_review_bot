@@ -1,0 +1,10 @@
+[
+  [
+    "class Review(BaseModel):",
+    "class ScreeningFinding(BaseModel):\n    id: int\n    status: Literal[\"confirmed\", \"rejected\"]\n    evidence: str\n\nclass Review(BaseModel):\n    screening_findings: List[ScreeningFinding] = Field(description=\"Evidence-based decisions for findings from the first pass. Include only IDs verifiable in the current diff fragment.\")"
+  ],
+  [
+    "\n  merge_recommendation:",
+    "\n  screening_findings: []\n  merge_recommendation:"
+  ]
+]

@@ -1,6 +1,7 @@
 """Entry point for the isolated PR-Agent 0.50.0 CLI process."""
 import itertools
 import json
+import os
 import sys
 from copy import copy
 from pathlib import Path
@@ -16,7 +17,7 @@ from pr_agent.git_providers.gitlab_provider import GitLabProvider
 from pr_agent.tools.pr_reviewer import PRReviewer
 
 
-def review_prompt_with_severity(template, replacements):
+def apply_prompt_replacements(template, replacements):
     # Keep the pinned PR-Agent schema and its YAML examples consistent with the bot's parser.
     for original, replacement in replacements:
         template = template.replace(original, replacement)
@@ -32,12 +33,23 @@ def main():
     requests = itertools.count(1)
     settings = get_settings()
     # The runner starts with python -P to keep the bot's gitlab.py off sys.path.
-    replacements_path = Path(__file__).resolve().parents[1] / "prompts" / "agent-template-replacements.json"
+    prompts = Path(__file__).resolve().parents[1] / "prompts"
+    replacements_path = prompts / "agent-template-replacements.json"
     with replacements_path.open(encoding="utf-8") as stream:
         replacements = json.load(stream)
+    screening = os.environ.get("REVIEW_BOT_SCREENING") == "1"
+    if screening:
+        replacements.extend(json.loads((prompts / "agent-screening-replacements.json").read_text(encoding="utf-8")))
+    candidate_path = os.environ.get("REVIEW_BOT_SCREENING_FINDINGS")
+    if candidate_path:
+        candidates = Path(candidate_path).read_text(encoding="utf-8")
+        instructions = settings.pr_reviewer.extra_instructions
+        reconciliation = (prompts / "agent-reconciliation.txt").read_text(encoding="utf-8")
+        settings.set("PR_REVIEWER.EXTRA_INSTRUCTIONS", instructions + "\n\n" + reconciliation + candidates)
+        replacements.extend(json.loads((prompts / "agent-reconciliation-replacements.json").read_text(encoding="utf-8")))
     for part in ("system", "user"):
         template = settings.pr_review_prompt[part]
-        settings.set(f"PR_REVIEW_PROMPT.{part.upper()}", review_prompt_with_severity(template, replacements))
+        settings.set(f"PR_REVIEW_PROMPT.{part.upper()}", apply_prompt_replacements(template, replacements))
 
     def progress(message):
         with open(progress_path, "a", encoding="utf-8") as stream:
@@ -75,9 +87,8 @@ def main():
             if reviewer.review_chunk_count > 1 else [reviewer.patches_diff or ""]
         )
         # PR-Agent keeps only the first non-empty value for custom review fields.
-        requirement_batches = [
-            chunk[1]["review"].get("requirements")
-            for _, chunk in sorted(getattr(reviewer, "_chunked_results", {}).items())
+        chunk_reviews = [
+            chunk[1]["review"] for _, chunk in sorted(getattr(reviewer, "_chunked_results", {}).items())
         ]
         rendered = {line for prompt in prompts for line in prompt.splitlines() if line.startswith("## File: ")}
         Path(metadata_path).write_text(json.dumps({
@@ -88,7 +99,9 @@ def main():
                 if file.patch and not file.content_fetch_failed and f"## File: '{file.filename.strip()}'" in rendered
             ],
             "successful_requests": details.num_ai_calls if details else None,
-            "requirement_batches": requirement_batches,
+            "requirement_batches": [chunk.get("requirements") for chunk in chunk_reviews],
+            "finding_decision_batches": [chunk.get("screening_findings") for chunk in chunk_reviews] if candidate_path else [],
+            "screening_batches": [chunk.get("screening_reason") for chunk in chunk_reviews] if screening else [],
         }))
         return result
 

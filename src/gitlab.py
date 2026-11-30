@@ -3,6 +3,8 @@ import re
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from localization import translate
+
 
 TASK_KEY = r"\b[A-Z0-9]+-[0-9]+\b"
 
@@ -45,7 +47,7 @@ class GitLab:
         headers = {"PRIVATE-TOKEN": self.token}
         if payload is not None or write:
             if not self.write_token:
-                raise RuntimeError("Токен публикации не настроен.")
+                raise RuntimeError(translate("error.gitlab_write_token"))
             headers = {"PRIVATE-TOKEN": self.write_token, "Content-Type": "application/json"}
         request = Request(self.base_url + path, headers=headers,
                           data=json.dumps(payload).encode() if payload is not None else None)
@@ -60,12 +62,12 @@ class GitLab:
         seen = set()
         while page:
             if not page.isdecimal() or page in seen:
-                raise ValueError("Некорректная пагинация GitLab.")
+                raise ValueError(translate("error.gitlab_pagination"))
             seen.add(page)
             separator = "&" if "?" in path else "?"
             values, headers = self.request(path + separator + urlencode({"per_page": 100, "page": page}))
             if not isinstance(values, list):
-                raise ValueError("Некорректный ответ GitLab.")
+                raise ValueError(translate("error.gitlab_response"))
             yield from values
             next_page = headers.get("X-Next-Page")
             if next_page is not None:
@@ -88,7 +90,7 @@ class GitLab:
         mr = self.get(path)
         versions = self.get(path + "/versions?per_page=1")
         if not versions:
-            raise RuntimeError("Версия diff ещё не готова.")
+            raise RuntimeError(translate("error.gitlab_diff_pending"))
         version_id = int(versions[0]["id"])
         version = self.get(f"{path}/versions/{version_id}")
         refs = {f"{name}_sha": version[f"{name}_commit_sha"] for name in ("base", "start", "head")}
@@ -100,7 +102,7 @@ class GitLab:
             "discussion_ids": [discussion["id"] for discussion in self.discussions(project, iid)],
         }
         if mr.get("diff_refs") != refs or not self.is_current(project, snapshot):
-            raise RuntimeError("Версия MR изменилась или diff ещё не готов.")
+            raise RuntimeError(translate("error.gitlab_snapshot_changed"))
         size = str(version.get("real_size", ""))
         snapshot["incomplete"] = (
             version.get("state") != "collected" or not size.isdecimal()

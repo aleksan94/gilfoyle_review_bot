@@ -1,1 +1,0 @@
-Find literal text in UTF-8 files at MR head. Use an empty directory for the entire tree.

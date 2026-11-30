@@ -24,6 +24,8 @@ from localization import messages, translate
 from review import ReviewError, Reviewer
 from tracker import Tracker, TrackerIssueNotFound
 
+from localization import translate
+
 
 logger = logging.getLogger(__name__)
 HEARTBEAT_SECONDS = 30
@@ -150,11 +152,11 @@ def configure_tracker():
     if not (token_file or org_id or cloud_org_id):
         return None
     if bool(org_id) == bool(cloud_org_id):
-        raise SystemExit("Set exactly one Tracker organization ID")
+        raise SystemExit(translate("error.tracker_org_id"))
     token = secret(token_file or "/run/secrets/tracker-token")
     include_images = os.getenv("TRACKER_INCLUDE_IMAGES", "true").strip().lower()
     if include_images not in {"true", "false"}:
-        raise SystemExit("Set TRACKER_INCLUDE_IMAGES to true or false")
+        raise SystemExit(translate("error.tracker_include_images"))
     return Tracker(token, org_id or cloud_org_id, cloud_org=bool(cloud_org_id),
                    include_images=include_images == "true")
 
@@ -167,13 +169,14 @@ def configure_reviewer():
         return None
     url = urlsplit(endpoint)
     if url.scheme != "https" or not url.hostname or url.username or url.password or url.fragment:
-        raise SystemExit("Set REVIEW_API_URL to an HTTPS Chat Completions endpoint")
+        raise SystemExit(translate("error.review_api_url"))
     if not model:
-        raise SystemExit("Set REVIEW_MODEL")
+        raise SystemExit(translate("error.review_model_required"))
     token = secret(token_file or "/run/secrets/review-api-token")
     return make_reviewer(endpoint, model, token, os.getenv("REVIEW_ENGINE", "pr-agent"), {
         "prompt_file": os.getenv("REVIEW_PROMPT_FILE"),
         "image_model": os.getenv("REVIEW_IMAGE_MODEL"),
+        "deep_model": os.getenv("REVIEW_DEEP_MODEL"),
         **{name: int(os.environ["REVIEW_" + name.upper()]) for name in REVIEW_LIMITS
            if "REVIEW_" + name.upper() in os.environ},
     })
@@ -201,7 +204,7 @@ class Project:
 def secret(path):
     value = Path(path).read_text().strip()
     if not value:
-        raise ValueError(f"Пустой файл секрета: {path}")
+        raise ValueError(translate("error.empty_secret", path=path))
     return value
 
 
@@ -212,15 +215,18 @@ def make_reviewer(endpoint, model, token, engine, values=None):
     url = urlsplit(endpoint)
     if (url.scheme != "https" or not url.hostname or url.username or url.password
             or url.query or url.fragment or not url.path.endswith("/chat/completions")):
-        raise ValueError("Укажите HTTPS endpoint Chat Completions.")
+        raise ValueError(translate("error.review_endpoint"))
     if engine not in {"pr-agent", "python"} or not model:
-        raise ValueError("Проверьте настройки исполнителя и модели.")
+        raise ValueError(translate("error.review_engine_model"))
+    values = values or {}
+    deep_model = (values.get("deep_model") or "").strip() or None
+    if deep_model and (engine != "pr-agent" or deep_model == model):
+        raise ValueError(translate("error.deep_model_config"))
     if engine == "python":
         return Reviewer(endpoint, model, token)
-    values = values or {}
     limits = {name: setting(values, name, *bounds) for name, bounds in REVIEW_LIMITS.items()}
     return AgentReviewer(endpoint, model, token, prompt_file=values.get("prompt_file"),
-                         image_model=values.get("image_model"), **limits)
+                         image_model=values.get("image_model"), deep_model=deep_model, **limits)
 
 
 def configure_projects(root, config=None):
@@ -249,7 +255,7 @@ def configure_projects(root, config=None):
                 url = urlsplit(api)
                 if (url.scheme != "https" or not url.hostname or url.username or url.password
                         or url.query or url.fragment or not url.path.rstrip("/").endswith("/api/v4")):
-                    raise ValueError("Укажите HTTPS адрес GitLab API v4.")
+                    raise ValueError(translate("error.gitlab_api_url"))
             token = secret(item["token_file"])
             write = item.get("write_token_file")
             gitlabs[name] = (host, GitLab(host, token, api, secret(write) if write else None))
@@ -277,14 +283,14 @@ def configure_projects(root, config=None):
 
     projects = {project.key: project for project in entries}
     if not projects or len(projects) != len(entries):
-        raise ValueError("Укажите уникальные разрешённые проекты GitLab.")
+        raise ValueError(translate("error.gitlab_projects"))
     for project in entries:
         re.compile(project.task_pattern)
         if project.publication not in {"manual", "auto", "disabled"}:
-            raise ValueError("Неизвестный режим публикации.")
+            raise ValueError(translate("error.publication_mode"))
         if project.publication == "auto" and (not project.gitlab.write_token
                                                 or not isinstance(project.reviewer, AgentReviewer)):
-            raise ValueError("Автопубликации требуются PR-Agent и токен записи.")
+            raise ValueError(translate("error.auto_publication_config"))
     return projects
 
 
@@ -693,12 +699,30 @@ def review_buttons(project, job_id, status):
     return buttons
 
 
+def finding_location(finding):
+    position = finding["position"]
+    side = "new" if position.get("new_line") is not None else "old"
+    start = position[f"{side}_line"]
+    end = finding.get("end_line", start)
+    location = f"{position[f'{side}_path']}:{start}" + (f"–{end}" if end != start else "")
+    if side == "old":
+        location += translate("report.old_version")
+    return location
+
+
 def review_markdown(snapshot, status, counts, link, iid, tracker_host):
     lines = [translate("report.title", iid=iid), "", translate("report.open_mr", link=link), ""]
     result = snapshot["review"]
     if isinstance(result, str):
         return "\n".join([*lines, result, ""])
     lines.extend([review_summary(snapshot, status, *counts) + review_provenance(snapshot, tracker_host), ""])
+    if route := result.get("route"):
+        lines.extend([translate("report.routing", reason=translate(f"routing.{route['reason']}")), ""])
+        for item in route["passes"]:
+            lines.append(translate("report.model_pass", stage=translate(f"routing.{item['stage']}"),
+                                   model=escape(item["model"]), seconds=item["seconds"],
+                                   status=translate("routing.failed") if item.get("failed") else ""))
+        lines.append("")
     if requirements := result.get("requirements"):
         statuses = messages("requirement")
 
@@ -714,17 +738,22 @@ def review_markdown(snapshot, status, counts, link, iid, tracker_host):
         lines.append("")
     levels = messages("severity")
     for index, finding in enumerate(result["findings"], 1):
-        position = finding["position"]
-        side = "new" if position.get("new_line") is not None else "old"
-        start = position[f"{side}_line"]
-        end = finding.get("end_line", start)
-        location = f"{position[f'{side}_path']}:{start}" + (f"–{end}" if end != start else "")
-        if side == "old":
-            location += translate("report.old_version")
+        location = finding_location(finding)
         lines.extend([f"## {index}. {finding['title']}", "",
                       f"{levels[finding['severity']]} · `{location}`", "", finding["body"], ""])
         if finding.get("suggestion") is not None:
             lines.extend([translate("report.suggestion"), "", "```", finding["suggestion"], "```", ""])
+    if audit := result.get("screening_audit"):
+        lines.extend([translate("report.screening_audit"), ""])
+        for row in audit:
+            finding = row["finding"]
+            lines.extend([
+                f"### {finding['title']}", "",
+                f"{translate('routing.' + row['status'])} · `{finding_location(finding)}`",
+                "", row["evidence"], "",
+            ])
+            if row["status"] != "confirmed":
+                lines.extend([finding["body"], ""])
     return "\n".join(lines)
 
 
@@ -813,7 +842,11 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
                 logger.info("Git checkout ready: job=%s project=%r mr=%s", job_id, key, iid)
                 if isinstance(project.reviewer, AgentReviewer):
                     result = project.reviewer.review(
-                        project.gitlab, snapshot, project.path,
+                        project.gitlab, snapshot, project.path, job_id=job_id,
+                        on_stage=lambda stage, reason: notify(
+                            token, chat, translate(f"queue.review_{stage}", iid=iid,
+                                                   reason=translate(f"routing.{reason}") if reason else ""),
+                        ),
                         cancelled=lambda: db.execute("SELECT status FROM review_jobs WHERE update_id=?",
                                                      (job_id,)).fetchone()[0] == "cancelled",
                     )
@@ -1380,7 +1413,7 @@ async def main():
     users = set(telegram_config["user_ids"]) if config else ids("TELEGRAM_USER_IDS")
     chats = set(telegram_config.get("chat_ids", [])) if config else ids("TELEGRAM_CHAT_IDS")
     if not users:
-        raise SystemExit("Укажите разрешённых пользователей Telegram.")
+        raise SystemExit(translate("error.telegram_users_required"))
     token = secret(telegram_config.get("token_file") or os.environ["TELEGRAM_TOKEN_FILE"])
     db_path = os.environ["DB_PATH"]
     projects = configure_projects(Path(db_path).parent / "git", config)

@@ -1,1 +1,0 @@
-Read up to 120 numbered lines of a UTF-8 file at MR head.

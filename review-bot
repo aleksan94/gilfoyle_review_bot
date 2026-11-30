@@ -19,7 +19,7 @@ case "$target:$#" in
             --group-add "$(stat -c %g "$socket")"
         ;;
     *)
-        printf '%s\n' 'Использование: ./review-bot [help|init|up|stop|restart|ps|logs|config|test]' >&2
+        cat locales/ru-cli-usage.txt >&2
         exit 2
         ;;
 esac

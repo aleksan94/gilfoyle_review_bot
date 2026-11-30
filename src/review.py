@@ -11,7 +11,7 @@ from uuid import uuid4
 from gitlab import NoRedirect
 from localization import translate
 from process_logs import model_request
-from prompt_loader import load_prompt
+from prompt_loader import PROMPTS_DIR, load_prompt
 
 
 MAX_FILE_BYTES = 512_000
@@ -28,28 +28,7 @@ class ReviewError(RuntimeError):
     pass
 
 
-def tool(name, description, properties):
-    return {
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": {
-                "type": "object",
-                "properties": {key: {"type": kind} for key, kind in properties.items()},
-                "required": list(properties),
-                "additionalProperties": False,
-            },
-        },
-    }
-
-
-TOOLS = [
-    tool("read_file", load_prompt("python-tool-read-file"),
-         {"path": "string", "start_line": "integer", "end_line": "integer"}),
-    tool("search_code", load_prompt("python-tool-search-code"),
-         {"query": "string", "directory": "string"}),
-]
+TOOLS = json.loads(load_prompt("python-review-tools", PROMPTS_DIR / "python-review-tools.json"))
 
 DSML = "｜DSML｜"
 DSML_CALLS = re.compile(r"<｜DSML｜ calls>(.*?)</｜DSML｜ calls>", re.S)
@@ -97,28 +76,28 @@ class ReviewFiles:
     def path(self, name):
         path = Path(name)
         if path.is_absolute() or any(part in {".git", ".."} for part in path.parts):
-            raise ValueError("Укажите путь внутри рабочей копии.")
+            raise ValueError(translate("error.tool_path"))
         result = self.root
         for part in path.parts:
             result = result / part
             if result.is_symlink():
-                raise ValueError("Символические ссылки пропускаются.")
+                raise ValueError(translate("error.tool_symlink"))
         return result
 
     def lines(self, path):
         if not path.is_file():
-            raise ValueError("Файл отсутствует.")
+            raise ValueError(translate("error.tool_file_missing"))
         with path.open("rb") as stream:
             data = stream.read(MAX_FILE_BYTES + 1)
         if len(data) > MAX_FILE_BYTES or b"\0" in data:
-            raise ValueError("Файл слишком большой или содержит бинарные данные.")
+            raise ValueError(translate("error.tool_file_unsupported"))
         return data.decode("utf-8").removesuffix("\n").split("\n") if data else []
 
     def read_file(self, path, start_line, end_line):
         if type(start_line) is not int or type(end_line) is not int:
-            raise ValueError("Укажите целые номера строк.")
+            raise ValueError(translate("error.tool_line_numbers"))
         if not 1 <= start_line <= end_line < start_line + 120:
-            raise ValueError("Укажите диапазон до 120 строк.")
+            raise ValueError(translate("error.tool_line_range"))
         lines = self.lines(self.path(path))
         selected = lines[start_line - 1:end_line]
         return {
@@ -133,10 +112,10 @@ class ReviewFiles:
 
     def search_code(self, query, directory):
         if not isinstance(query, str) or not 1 <= len(query) <= 200 or "\n" in query:
-            raise ValueError("Укажите строку поиска длиной до 200 символов.")
+            raise ValueError(translate("error.tool_search_query"))
         base = self.path(directory)
         if not base.is_dir():
-            raise ValueError("Каталог отсутствует.")
+            raise ValueError(translate("error.tool_directory_missing"))
         matches = []
         skipped = 0
         for current, dirs, names in os.walk(base):
@@ -165,7 +144,7 @@ class ReviewFiles:
             method = methods[call["name"]]
             return method(**json.loads(call["arguments"]))
         except (KeyError, TypeError, ValueError, OSError) as exc:
-            return {"error": str(exc) if type(exc) is ValueError else "Не удалось выполнить запрос к рабочей копии."}
+            return {"error": str(exc) if type(exc) is ValueError else translate("error.tool_failed")}
 
 
 class Reviewer:
@@ -307,10 +286,10 @@ class Reviewer:
                         logger.info("Review reading repository evidence: tool_call=%d", calls_used + 1)
                         output = json.dumps(files.run(call["function"]), ensure_ascii=False)
                         if len(output.encode()) > 24_000:
-                            output = json.dumps({"error": "Результат слишком большой. Сузьте запрос."}, ensure_ascii=False)
+                            output = json.dumps({"error": translate("error.tool_result_limit")}, ensure_ascii=False)
                         evidence.append({"request": call["function"], "result": json.loads(output)})
                     else:
-                        output = '{"error":"Лимит запросов исчерпан."}'
+                        output = json.dumps({"error": translate("error.tool_call_limit")}, ensure_ascii=False)
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": output})
                     calls_used += 1
         except (KeyError, TypeError, AttributeError):

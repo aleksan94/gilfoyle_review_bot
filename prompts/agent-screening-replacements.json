@@ -1,0 +1,10 @@
+[
+  [
+    "class Review(BaseModel):",
+    "class Review(BaseModel):\n    screening_reason: Literal[\"simple\", \"business_logic\", \"cross_module\", \"missing_context\"] = Field(description=\"Choose simple only for local, low-impact changes verifiable from the provided context. Choose business_logic for non-trivial changes to domain rules, state, permissions, data integrity or contracts. Choose cross_module when behavior depends on interactions across modules. Choose missing_context when you cannot establish the impact or verify requirements with the supplied context. Review the diff fully regardless of the choice.\")"
+  ],
+  [
+    "\n  merge_recommendation:",
+    "\n  screening_reason: simple\n  merge_recommendation:"
+  ]
+]

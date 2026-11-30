@@ -19,6 +19,7 @@ org_id = "123456"
 [review.opencode]
 url = "https://opencode.ai/zen/go/v1/chat/completions"
 model = "deepseek-v4.1-flash"
+# deep_model = "glm-5.3"
 # image_model = "deepseek-v4-flash-vision-exp"
 token_file = "/run/secrets/review-api-token"
 # prompt_file = "/etc/review-bot/review-prompt.txt"

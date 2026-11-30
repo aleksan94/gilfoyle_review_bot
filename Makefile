@@ -5,15 +5,7 @@ COMPOSE = docker compose --project-directory . --env-file .env
 .PHONY: help init up stop restart ps logs config test
 
 help:
-	@printf '%s\n' \
-		'make init     Создать .env и каталог для токенов' \
-		'make up       Собрать образ и запустить бота в фоне' \
-		'make stop     Остановить бота' \
-		'make restart  Перезапустить контейнер бота' \
-		'make ps       Показать состояние контейнеров' \
-		'make logs     Следить за логами бота' \
-		'make config   Проверить конфигурацию Compose' \
-		'make test     Запустить тесты'
+	@cat locales/ru-cli-help.txt
 
 init:
 	mkdir -p -m 700 .local/secrets
