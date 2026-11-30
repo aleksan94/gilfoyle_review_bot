@@ -1,0 +1,23 @@
+Верни одним сообщением один JSON-объект без текста вокруг. Используй следующую структуру:
+{
+  "review": {
+    "merge_recommendation": "no_concerns_found | needs_review | changes_required",
+    "key_issues_to_review": [
+      {
+        "relevant_file": "путь из списка файлов MR",
+        "issue_header": "[major] краткий заголовок",
+        "issue_content": "проблема, последствие и конкретное исправление",
+        "start_line": 1,
+        "end_line": 1
+      }
+    ],
+    "requirements": [],
+    "regressions": []
+  },
+  "coverage": {
+    "files_not_reviewed": [],
+    "files_partially_reviewed": []
+  }
+}
+Выбери одно значение merge_recommendation. В coverage перечисляй new_path из списка MR, в том
+числе для удалённых файлов. При недостаточном охвате выбери needs_review или changes_required.

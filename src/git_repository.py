@@ -39,7 +39,8 @@ class GitRepositoryCache:
                 "--config-env=http.extraHeader=REVIEW_BOT_GIT_AUTH",
                 "-c", "http.followRedirects=false",
             ]
-        operation = args[2] if args[0] == "-C" else args[0]
+        arguments = args[2:] if args[0] == "-c" else args
+        operation = arguments[2] if arguments[0] == "-C" else arguments[0]
         started = monotonic()
         logger.info("Git operation started: command=%s", operation)
         try:
@@ -137,7 +138,7 @@ class GitRepositoryCache:
             return False
 
     @contextmanager
-    def checkout(self, project, iid, diff_refs):
+    def checkout(self, project, iid, diff_refs, *, symlinks=True):
         head = diff_refs["head_sha"]
         base = diff_refs["base_sha"]
         if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (head, base)):
@@ -168,7 +169,8 @@ class GitRepositoryCache:
                 raise GitError(translate("error.git_base_missing")) from None
 
         try:
-            self.git("-C", repository, "worktree", "add", "--detach", checkout, head)
+            options = () if symlinks else ("-c", "core.symlinks=false")
+            self.git(*options, "-C", repository, "worktree", "add", "--detach", checkout, head)
             if self.git("-C", checkout, "rev-parse", "HEAD") != head:
                 raise GitError(translate("error.git_checkout_mismatch"))
             yield checkout

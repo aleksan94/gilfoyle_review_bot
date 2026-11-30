@@ -21,6 +21,7 @@ from dialogue import configure_dialogue, setting
 from git_repository import GitError, GitRepositoryCache
 from gitlab import TASK_KEY, GitLab, find_task_keys
 from localization import messages, translate
+from opencode_review import OpenCodeReviewer
 from review import ReviewError, Reviewer
 from tracker import Tracker, TrackerIssueNotFound
 
@@ -177,6 +178,8 @@ def configure_reviewer():
         "prompt_file": os.getenv("REVIEW_PROMPT_FILE"),
         "image_model": os.getenv("REVIEW_IMAGE_MODEL"),
         "deep_model": os.getenv("REVIEW_DEEP_MODEL"),
+        **{name: value for name in OPENCODE_TOKEN_SETTINGS
+           if (value := os.getenv("REVIEW_" + name.upper(), "").strip())},
         **{name: int(os.environ["REVIEW_" + name.upper()]) for name in (*REVIEW_LIMITS, "deep_ai_timeout")
            if "REVIEW_" + name.upper() in os.environ},
     })
@@ -210,25 +213,30 @@ def secret(path):
 
 REVIEW_LIMITS = {"timeout": (1200, 1, 7200), "ai_timeout": (300, 1, 1800), "retries": (0, 0, 10)}
 
+OPENCODE_TOKEN_SETTINGS = ("context", "output", "deep_context", "deep_output")
+
 
 def make_reviewer(endpoint, model, token, engine, values=None):
     url = urlsplit(endpoint)
     if (url.scheme != "https" or not url.hostname or url.username or url.password
             or url.query or url.fragment or not url.path.endswith("/chat/completions")):
         raise ValueError(translate("error.review_endpoint"))
-    if engine not in {"pr-agent", "python"} or not model:
+    if engine not in {"pr-agent", "opencode", "python"} or not model:
         raise ValueError(translate("error.review_engine_model"))
     values = values or {}
     deep_model = (values.get("deep_model") or "").strip() or None
-    if deep_model and (engine != "pr-agent" or deep_model == model):
+    if deep_model and (engine == "python" or deep_model == model):
         raise ValueError(translate("error.deep_model_config"))
     if engine == "python":
         return Reviewer(endpoint, model, token)
     limits = {name: setting(values, name, *bounds) for name, bounds in REVIEW_LIMITS.items()}
     deep_ai_timeout = setting(values, "deep_ai_timeout", *REVIEW_LIMITS["ai_timeout"]) if "deep_ai_timeout" in values else None
-    return AgentReviewer(endpoint, model, token, prompt_file=values.get("prompt_file"),
-                         image_model=values.get("image_model"), deep_model=deep_model,
-                         deep_ai_timeout=deep_ai_timeout, **limits)
+    reviewer_class = OpenCodeReviewer if engine == "opencode" else AgentReviewer
+    if engine == "opencode":
+        limits["token_settings"] = {name: values[name] for name in OPENCODE_TOKEN_SETTINGS if name in values}
+    return reviewer_class(endpoint, model, token, prompt_file=values.get("prompt_file"),
+                          image_model=values.get("image_model"), deep_model=deep_model,
+                          deep_ai_timeout=deep_ai_timeout, **limits)
 
 
 def configure_projects(root, config=None):
@@ -914,17 +922,21 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
             if snapshot.get("confirmed_without_task") and not project.gitlab.is_current(
                     project.path, snapshot, task_source=lambda mr: saved_task_source(project, mr)):
                 raise StaleReview(translate("review.stale"))
-            with project.repositories.checkout(project.path, iid, snapshot["diff_refs"]) as checkout:
+            with project.repositories.checkout(
+                project.path, iid, snapshot["diff_refs"],
+                symlinks=not isinstance(project.reviewer, OpenCodeReviewer),
+            ) as checkout:
                 logger.info("Git checkout ready: job=%s project=%r mr=%s", job_id, key, iid)
                 if isinstance(project.reviewer, AgentReviewer):
                     project.repositories.recover_snapshot(checkout, snapshot)
-                    previous = db.execute("""SELECT previous.snapshot FROM review_jobs j
-                        JOIN gitlab_results previous ON previous.update_id=j.retry_of
-                        WHERE j.update_id=?""", (job_id,)).fetchone()
-                    if previous and previous[0]:
-                        previous_chunks = json.loads(previous[0]).get("review_chunks")
-                        if previous_chunks and "review_chunks" not in snapshot:
-                            snapshot["review_chunks"] = previous_chunks
+                    if not isinstance(project.reviewer, OpenCodeReviewer):
+                        previous = db.execute("""SELECT previous.snapshot FROM review_jobs j
+                            JOIN gitlab_results previous ON previous.update_id=j.retry_of
+                            WHERE j.update_id=?""", (job_id,)).fetchone()
+                        if previous and previous[0]:
+                            previous_chunks = json.loads(previous[0]).get("review_chunks")
+                            if previous_chunks and "review_chunks" not in snapshot:
+                                snapshot["review_chunks"] = previous_chunks
                     result = project.reviewer.review(
                         project.gitlab, snapshot, project.path, checkout=checkout, job_id=job_id,
                         checkpoint=lambda: save(db, job_id, "git_pending", snapshot),

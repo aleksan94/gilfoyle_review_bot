@@ -17,6 +17,7 @@ org_id = "123456"
 # include_images = true
 
 [review.opencode]
+# engine = "opencode" # По умолчанию pr-agent
 url = "https://opencode.ai/zen/go/v1/chat/completions"
 model = "deepseek-v4.1-flash"
 # deep_model = "glm-5.3"
@@ -26,6 +27,11 @@ token_file = "/run/secrets/review-api-token"
 # timeout = 900
 # ai_timeout = 180
 # deep_ai_timeout = 600
+# Лимиты OpenCode в токенах.
+# context = 1000000
+# output = 32000
+# deep_context = 1000000
+# deep_output = 32000
 # retries = 1
 
 [[projects]]

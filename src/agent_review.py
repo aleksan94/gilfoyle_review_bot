@@ -153,7 +153,7 @@ def assess_regressions(batches):
     return list(scenarios.values())
 
 
-def validate_review(raw, metadata, snapshot):
+def validate_review(raw, metadata, snapshot, *, engine=f"PR-Agent {VERSION}"):
     try:
         review = raw["review"]
         verdict = review["merge_recommendation"]
@@ -233,7 +233,7 @@ def validate_review(raw, metadata, snapshot):
 
     attachments = (snapshot.get("task_context") or {}).get("attachments_unavailable", [])
     result = {
-        "engine": f"PR-Agent {VERSION}", "diff_refs": snapshot["diff_refs"], "version_id": snapshot["version_id"],
+        "engine": engine, "diff_refs": snapshot["diff_refs"], "version_id": snapshot["version_id"],
         "recommendation": verdict, "findings": findings,
         "coverage": {
             "files_in_snapshot": len(diffs), "files_reviewed": len((set(diffs) & reviewed) - set(clipped)),
