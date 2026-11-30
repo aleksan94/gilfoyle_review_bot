@@ -1086,6 +1086,7 @@ def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, p
         reply_text = "\n".join([*reply_links, reply_text])
     context = {"message": text[:limits["context_chars"] // 3],
                "reply": reply_text[:limits["context_chars"] // 3],
+               "queue_admin": user in dialogue.admins,
                "history": []}
     for turn in history:
         candidate = [turn, *context["history"]]

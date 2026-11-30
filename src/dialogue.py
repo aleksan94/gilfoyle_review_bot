@@ -79,7 +79,7 @@ class Dialogue:
         )
 
     def decide(self, context):
-        instructions = load_prompt("dialog-decision", strip=False)
+        instructions = load_prompt("dialog-decision") + "\n\n" + load_prompt("dialog-capabilities")
         for attempt in range(self.limits["retries"] + 1):
             try:
                 content = self.request(instructions, context, self.limits["timeout"])
