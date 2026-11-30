@@ -412,14 +412,13 @@ class ReviewRoutingTest(unittest.TestCase):
         self.reviewer = AgentReviewer("https://example.com/v1/chat/completions", "flash", "test",
                                       deep_model="glm")
         self.gitlab = Mock()
-        self.stages = Mock()
         self.saved = snapshot()
         self.patch = patch.object(self.reviewer, "_review_once")
         self.once = self.patch.start()
         self.addCleanup(self.patch.stop)
 
     def review(self, **kwargs):
-        return self.reviewer.review(self.gitlab, self.saved, "group/project", on_stage=self.stages, **kwargs)
+        return self.reviewer.review(self.gitlab, self.saved, "group/project", **kwargs)
 
     def result(self, reason=None, *, partial=False):
         result = {"usage": {}, "requests": 1, "coverage": {"partial": partial},
@@ -436,7 +435,6 @@ class ReviewRoutingTest(unittest.TestCase):
         result = self.review()
         self.assertEqual(self.models(), ["flash"])
         self.assertEqual(result["route"]["reason"], "simple")
-        self.stages.assert_called_once_with("screening", None)
 
     def test_routes_renamed_migration_directly(self):
         self.saved["diffs"][0]["old_path"] = "database/migrations/old.php"
@@ -444,7 +442,7 @@ class ReviewRoutingTest(unittest.TestCase):
         result = self.review()
         self.assertEqual(self.models(), ["glm"])
         self.assertEqual(result["route"]["reason"], "sensitive_path")
-        self.stages.assert_called_once_with("deep", "sensitive_path")
+        self.assertEqual(result["route"]["passes"][0]["stage"], "deep")
 
     def test_escalates_complexity_partial_coverage_and_failed_screening(self):
         for first, reason in [
@@ -462,7 +460,7 @@ class ReviewRoutingTest(unittest.TestCase):
                 self.assertEqual(result["route"]["reason"], reason)
                 self.assertEqual(result["route"]["passes"][0].get("failed", False),
                                  reason == "screening_failed")
-                self.stages.assert_called_with("deep", reason)
+                self.assertEqual(result["route"]["reason"], reason)
 
     def test_does_not_start_deep_review_after_cancellation(self):
         self.once.return_value = self.result("cross_module")

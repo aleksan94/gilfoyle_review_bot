@@ -845,10 +845,6 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
                 if isinstance(project.reviewer, AgentReviewer):
                     result = project.reviewer.review(
                         project.gitlab, snapshot, project.path, job_id=job_id,
-                        on_stage=lambda stage, reason: notify(
-                            token, chat, translate(f"queue.review_{stage}", iid=iid,
-                                                   reason=translate(f"routing.{reason}") if reason else ""),
-                        ),
                         cancelled=lambda: db.execute("SELECT status FROM review_jobs WHERE update_id=?",
                                                      (job_id,)).fetchone()[0] == "cancelled",
                     )

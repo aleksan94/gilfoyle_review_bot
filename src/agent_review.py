@@ -296,8 +296,7 @@ class AgentReviewer:
                 raise ValueError("Empty image description")
         return text.strip()[:3000]
 
-    def review(self, gitlab, snapshot, project, *, cancelled=lambda: False,
-               on_stage=lambda stage, reason: None, job_id=None):
+    def review(self, gitlab, snapshot, project, *, cancelled=lambda: False, job_id=None):
         if not self.deep_model:
             return self._review_once(gitlab, snapshot, project, self.model, cancelled=cancelled, job_id=job_id)
 
@@ -307,7 +306,6 @@ class AgentReviewer:
         def run(stage, model, reason, *, screening=False):
             if cancelled():
                 raise ReviewError(translate("error.cancelled"))
-            on_stage(stage, reason)
             logger.info("job=%s review_stage=%s model=%s reason=%s", job_id, stage, model, reason or "-")
             started = monotonic()
             entry = {"model": model, "stage": stage}
