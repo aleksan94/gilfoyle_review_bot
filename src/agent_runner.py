@@ -58,12 +58,22 @@ def main():
         request = next(requests)
         started = monotonic()
         progress(f"model_request={request} status=started")
+        loop = asyncio.get_running_loop()
+
+        def log_waiting():
+            nonlocal heartbeat
+            progress(f"model_request={request} status=waiting seconds={monotonic() - started:.1f}")
+            heartbeat = loop.call_later(30, log_waiting)
+
+        heartbeat = loop.call_later(30, log_waiting)
         try:
             result = await chat_completion(handler, *args, **kwargs)
         except Exception as exc:
             progress(f"model_request={request} status=failed seconds={monotonic() - started:.1f} "
                      f"error_type={type(exc).__name__}")
             raise
+        finally:
+            heartbeat.cancel()
         progress(f"model_request={request} status=completed seconds={monotonic() - started:.1f}")
         return result
 

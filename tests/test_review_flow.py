@@ -276,6 +276,10 @@ class FlowTests(unittest.TestCase):
     def test_publication_recovers_after_ambiguous_and_partial_writes(self):
         saved = snapshot()
         saved["review"] = checked(saved)
+        saved["review"]["findings"][0]["body"] = (
+            "Условие: выбор файлов. Ожидаемое поведение (до MR): отдельные запросы. "
+            "Фактически: один запрос. Последствие: превышение лимита. Исправление: отправлять по одному."
+        )
         gitlab = FakeGitLab()
         project = SimpleNamespace(gitlab=gitlab, path="group/project", reviewer=None)
         with tempfile.TemporaryDirectory() as directory:
@@ -286,6 +290,12 @@ class FlowTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT discussion_id FROM publications").fetchall(),
                                  [("discussion-1",)])
                 self.assertIn("```suggestion:-0+0\n  fix", gitlab.notes[0]["notes"][0]["body"])
+                self.assertIn(
+                    "\n\n**Условие:** выбор файлов.\n\n**Ожидаемое поведение (до MR):** отдельные запросы."
+                    "\n\n**Фактически:** один запрос.\n\n**Последствие:** превышение лимита."
+                    "\n\n**Исправление:** отправлять по одному.",
+                    gitlab.notes[0]["notes"][0]["body"],
+                )
             with closing(open_queue(db_path)) as db:
                 gitlab.current = False
                 with self.assertRaises(StaleReview):

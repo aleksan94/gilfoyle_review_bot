@@ -425,6 +425,12 @@ def error_message(exc):
 PUBLICATION_MARKER = re.compile(r"<!-- review-bot:[a-f0-9]{32}:\d+ -->\s*$")
 
 
+def format_publication_text(body):
+    labels = "|".join(map(re.escape, messages("report")["publication_section_labels"]))
+    pattern = rf"(?:^|(?<=[.!?])\s+|\n\s*)(?P<label>(?:{labels})(?: \([^()\n]+\))?):[ \t]+"
+    return re.sub(pattern, lambda match: f"\n\n**{match['label']}:** ", body).lstrip("\n")
+
+
 def publication_notes(project, iid, writer_id):
     for discussion in project.gitlab.discussions(project.path, iid):
         notes = discussion["notes"]
@@ -446,7 +452,7 @@ def find_publications(notes, markers):
     return indexed
 
 
-def find_duplicate(reviewer, notes, body, position):
+def find_duplicate(reviewer, notes, body, position, original_body):
     paths = {position.get("old_path"), position.get("new_path")} - {None}
     candidates = []
     coordinates = ("base_sha", "start_sha", "head_sha", "old_path", "new_path", "old_line", "new_line")
@@ -455,7 +461,7 @@ def find_duplicate(reviewer, notes, body, position):
         if (not note.get("resolvable") or note.get("resolved")
                 or not paths.intersection((existing.get("old_path"), existing.get("new_path")))):
             continue
-        if body == existing_body and all(position.get(key) == existing.get(key) for key in coordinates):
+        if existing_body in (body, original_body) and all(position.get(key) == existing.get(key) for key in coordinates):
             return discussion_id
         candidates.append({
             "id": discussion_id, "body": existing_body,
@@ -495,12 +501,16 @@ def publish(db, job_id, project, snapshot):
             continue
         finding = findings[index]
         level = messages("severity")[finding["severity"]]
-        body = translate("report.publication_body", level=level, title=finding["title"], body=finding["body"])
+        original_body = translate("report.publication_body", level=level, title=finding["title"], body=finding["body"])
+        body = translate("report.publication_body", level=level, title=finding["title"],
+                         body=format_publication_text(finding["body"]))
         if finding.get("suggestion") is not None:
             suggestion = finding["suggestion"]
-            body += f"\n\n```suggestion:-0+0\n{suggestion}\n```"
+            suggestion_block = f"\n\n```suggestion:-0+0\n{suggestion}\n```"
+            body += suggestion_block
+            original_body += suggestion_block
         position = finding["position"]
-        duplicate = find_duplicate(project.reviewer, notes, body, position)
+        duplicate = find_duplicate(project.reviewer, notes, body, position, original_body)
         require_current(project, snapshot)
         if duplicate is not None:
             record(index, duplicate, duplicate=True)
