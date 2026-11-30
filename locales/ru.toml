@@ -214,9 +214,18 @@ requirements_columns = "| Требование | Статус | Основани
 old_version = " (старая версия)"
 suggestion = "Предложение по исправлению"
 publication_body = "**{level}. {title}**\n\n{body}"
-publication_section_labels = ["Условие", "Условия", "Ожидаемое поведение", "Фактически", "Фактическое поведение", "Последствие", "Последствия", "Исправление"]
+gitlab_body = "**{level}.** {title}\n\n{body}"
+publication_consequence_labels = ["Последствие", "Последствия"]
+gitlab_severity = { minor = "LOW", major = "MEDIUM", critical = "HIGH", unknown = "UNKNOWN" }
+
 send_failed = "Не удалось отправить отчёт. Попробуйте ещё раз."
 sent = "Отчёт отправлен."
+
+[report.gitlab_sections]
+"Сценарий" = ["Условие", "Условия"]
+"Ожидание" = ["Ожидаемое поведение"]
+"Факт" = ["Фактически", "Фактическое поведение"]
+"Как чинить" = ["Исправление"]
 
 [requirement]
 met = "✅ Выполнено"

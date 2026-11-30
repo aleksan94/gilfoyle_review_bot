@@ -303,7 +303,7 @@ class FlowTests(unittest.TestCase):
         saved = snapshot()
         saved["review"] = checked(saved)
         saved["review"]["findings"][0]["body"] = (
-            "Условие: выбор файлов. Ожидаемое поведение (до MR): отдельные запросы. "
+            "Условие: выбор файлов `new.py`. Ожидаемое поведение (до MR): отдельные запросы. "
             "Фактически: один запрос. Последствие: превышение лимита. Исправление: отправлять по одному."
         )
         gitlab = FakeGitLab()
@@ -317,9 +317,9 @@ class FlowTests(unittest.TestCase):
                                  [("discussion-1",)])
                 self.assertIn("```suggestion:-0+0\n  fix", gitlab.notes[0]["notes"][0]["body"])
                 self.assertIn(
-                    "\n\n**Условие:** выбор файлов.\n\n**Ожидаемое поведение (до MR):** отдельные запросы."
-                    "\n\n**Фактически:** один запрос.\n\n**Последствие:** превышение лимита."
-                    "\n\n**Исправление:** отправлять по одному.",
+                    "**LOW.** Добавление\n\nСценарий: выбор файлов `new.py`."
+                    "\n\nОжидание (до MR): отдельные запросы.\n\nФакт: один запрос."
+                    "\n\nПоследствие: превышение лимита.\n\nКак чинить: отправлять по одному.",
                     gitlab.notes[0]["notes"][0]["body"],
                 )
             with closing(open_queue(db_path)) as db:
@@ -331,6 +331,7 @@ class FlowTests(unittest.TestCase):
                 publish(db, 21, project, saved)
                 publish(db, 21, project, saved)
                 self.assertEqual(gitlab.posts, 3)
+                self.assertTrue(gitlab.notes[1]["notes"][0]["body"].startswith("**MEDIUM.** Удаление"))
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM publications").fetchone(), (2,))
 
     def test_publication_skips_open_duplicates_without_changing_review(self):
@@ -360,7 +361,7 @@ class FlowTests(unittest.TestCase):
             reviewer.reset_mock()
             saved["publication_key"] = "d" * 32
             gitlab.notes[0]["notes"][0]["body"] = gitlab.notes[0]["notes"][0]["body"].replace(
-                "Добавление", "Та же проблема другими словами")
+                "**LOW.** Добавление", "**Мелкое. Та же проблема другими словами**")
             publish(db, 23, project, saved)
             reviewer.find_duplicate.assert_not_called()
             self.assertEqual(gitlab.posts, 3)
