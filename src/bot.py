@@ -797,9 +797,10 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
         buttons.append([{"text": label, "url": link}])
     params = {"reply_markup": {"inline_keyboard": buttons}} if buttons else {}
     category = "access" if status == "denied" else status if status in VOICE else "result"
+    if style_context and category == "result":
+        category = "review_complete"
     message = voiced(translate("queue.notice", label=label, text=text, elapsed=chartime(started)),
-                     dialogue, category=None if style_context and category == "result" else category,
-                     context=style_context)
+                     dialogue, category=category, context=style_context)
     publish_message_id = db.execute(
         "SELECT publish_message_id FROM review_jobs WHERE update_id=?", (job_id,)
     ).fetchone()[0]
@@ -995,19 +996,19 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
     if number:
         allowed = [p for p in projects.values() if permits(p, user, chat, users, chats)]
         if len(allowed) != 1:
-            return translate("queue.project_missing"), []
+            return voiced(translate("queue.project_missing"), category="missing"), []
         project, iid = allowed[0], number[1]
     else:
         host = extract_host(target)
         mr = parse_mr(target, host)
         if not mr:
-            return translate("queue.target_missing"), []
+            return voiced(translate("queue.target_missing"), category="missing"), []
         project, iid = projects.get(f"{host}/{mr[0]}"), mr[1]
         if not permits(project, user, chat, users, chats):
-            return translate("queue.project_denied"), []
+            return voiced(translate("queue.project_denied"), category="access"), []
     legacy = project.path if resolve_project(projects, project.path) is project else None
     if db.execute("SELECT 1 FROM review_jobs WHERE update_id=?", (update_id,)).fetchone():
-        return translate("queue.mr_waiting", iid=iid), []
+        return voiced(translate("queue.mr_waiting", iid=iid), category="duplicate"), []
     active = db.execute("""SELECT status, started FROM review_jobs WHERE project IN (?, ?) AND mr_iid=?
         AND status IN ('pending','tracker_pending','git_pending','publish_pending') LIMIT 1""",
                         (project.key, legacy, iid)).fetchone()
@@ -1015,14 +1016,16 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
         if active[1] is not None and (status_only or active[0] in {"pending", "tracker_pending"}):
             status, started = active
             stage = REVIEW_QUEUE[status]
-            return translate("queue.active_stage", iid=iid, stage=stage, elapsed=chartime(started)), []
-        return translate("queue.already_active", iid=iid), []
+            text = translate("queue.active_stage", iid=iid, stage=stage, elapsed=chartime(started))
+            return voiced(text, category="review_status"), []
+        return voiced(translate("queue.already_active", iid=iid), category="duplicate"), []
     if status_only:
         waiting = db.execute("""SELECT r.snapshot FROM review_jobs j JOIN gitlab_results r USING(update_id)
             WHERE j.project IN (?, ?) AND j.mr_iid=? AND j.status IN (?, ?, ?)
             ORDER BY j.update_id DESC LIMIT 1""", (project.key, legacy, iid, *CONTEXT_WAIT)).fetchone()
         if waiting:
-            return translate("queue.awaiting_context", iid=iid, context=context_prompt(json.loads(waiting[0]))), []
+            text = translate("queue.awaiting_context", iid=iid, context=context_prompt(json.loads(waiting[0])))
+            return voiced(text, category="awaiting_context"), []
     if not rerun:
         for job, old_chat, status, raw in db.execute("""SELECT j.update_id,j.chat_id,j.status,r.snapshot
             FROM review_jobs j JOIN gitlab_results r USING(update_id)
@@ -1034,27 +1037,25 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
             if not project.gitlab.is_current(project.path, snapshot, **source_check):
                 break
             buttons = review_buttons(project, job, status) if old_chat == chat else []
-            if status == "review_control":
-                return (translate("queue.control_saved", iid=iid)
-                        + review_provenance(snapshot, project.tracker_host), buttons)
-            return (f"MR !{iid} · {review_summary(snapshot, status, *publication_counts(db, job))}"
-                    + review_provenance(snapshot, project.tracker_host), buttons)
+            text = (translate("queue.control_saved", iid=iid) if status == "review_control"
+                    else f"MR !{iid} · {review_summary(snapshot, status, *publication_counts(db, job))}")
+            return voiced(text + review_provenance(snapshot, project.tracker_host), category="saved_review"), buttons
     if status_only:
-        return translate("queue.no_result", iid=iid), []
+        return voiced(translate("queue.no_result", iid=iid), category="review_status"), []
     queued = enqueue(db, update_id, chat, user, project.key, iid, legacy_project=legacy,
                      user_limit=limits["user_jobs"], total_limit=limits["total_jobs"])
     if queued == "ready":
         return "", []
     if queued == "waiting":
-        return translate("queue.enqueued", iid=iid), []
+        return voiced(translate("queue.enqueued", iid=iid), category="enqueued"), []
     if queued == "user_limit":
-        return translate("queue.user_limit_detail", iid=iid, message=USER_QUEUE_LIMIT,
-                         limit=limits["user_jobs"]), []
+        text = translate("queue.user_limit_detail", iid=iid, message=USER_QUEUE_LIMIT, limit=limits["user_jobs"])
+        return voiced(text, category="queue_limit"), []
     if queued == "total_limit":
-        return translate("queue.total_limit_detail", iid=iid, message=TOTAL_QUEUE_LIMIT), []
+        return voiced(translate("queue.total_limit_detail", iid=iid, message=TOTAL_QUEUE_LIMIT), category="queue_limit"), []
     if queued == "replay":
-        return translate("queue.mr_waiting", iid=iid), []
-    return translate("queue.already_active", iid=iid), []
+        return voiced(translate("queue.mr_waiting", iid=iid), category="duplicate"), []
+    return voiced(translate("queue.already_active", iid=iid), category="duplicate"), []
 
 
 def dialogue_action(db, update_id, chat, user, decision, dialogue, projects, users, chats):
@@ -1161,7 +1162,7 @@ def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, p
     try:
         decision = dialogue.decide(context)
         action = decision["action"]
-        category = {"review": "review", "rerun_review": "review", "review_status": "status",
+        category = {"review": "review", "rerun_review": "review", "review_status": "review",
                     "status": "status", "reply": "format"}.get(action, "cancellation")
         links_in_message = mr_links(text) if action in {"review", "rerun_review", "review_status"} else []
         if len(links_in_message) > 1:
@@ -1180,7 +1181,7 @@ def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, p
                                 category=failure_voice(exc)), []
     else:
         if decision["action"] != "reply":
-            if answer and category not in {"review", "status"}:
+            if answer and category != "review":
                 answer = voiced(answer, dialogue, category=category, context=context)
         elif not decision["text"].strip():
             answer = voiced(answer, category="format")
@@ -1242,7 +1243,7 @@ def handle_message(db, token, message, update_id, username, projects, users, cha
         if queued in {"ready", "waiting"}:
             if queued == "ready":
                 return
-            reply = voiced(translate("queue.enqueued", iid=mr[1]), category="pending")
+            reply = voiced(translate("queue.enqueued", iid=mr[1]), category="enqueued")
         elif queued == "replay":
             return
         else:
@@ -1264,14 +1265,13 @@ def send_review_report(db, token, query, project, job_id, iid, status, snapshot)
         telegram(token, "sendDocument", document=(f"review-mr-{iid}.md", markdown), **params)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         logger.warning("Review report delivery failed job=%s error=%s", job_id, type(exc).__name__)
-        return translate("report.send_failed")
-    return translate("report.sent")
+        return translate("report.send_failed"), "report_failed"
+    return translate("report.sent"), "report_sent"
 
 
 def handle_callback(db, token, query, projects, users, chats, dialogue=None):
     answer = translate("callback.unavailable")
-    context_answer = False
-    completed = False
+    category = "callback_error"
     clear_context_buttons = None
     match = CALLBACK.fullmatch(query.get("data") or "")
     cancellation = re.fullmatch(r"cancel:([0-9]{1,18})", query.get("data") or "")
@@ -1279,6 +1279,7 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None):
         answer, completed = confirm_queue_action(db, int(cancellation[1]),
                                                  query.get("message", {}).get("chat", {}).get("id"),
                                                  query["from"]["id"], dialogue, projects, users, chats)
+        category = "queue_cancelled" if completed else "callback_error"
     elif match:
         action, job_id = match.groups()
         row = db.execute("""SELECT j.chat_id, j.project, j.status, r.snapshot, j.user_id, j.mr_iid, j.running
@@ -1292,8 +1293,7 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None):
                 snapshot = json.loads(raw)
                 if action == "report":
                     if status in REVIEW_RESULT_STATUSES and snapshot.get("review"):
-                        answer = send_review_report(db, token, query, project, job_id, iid, status, snapshot)
-                        context_answer = True
+                        answer, category = send_review_report(db, token, query, project, job_id, iid, status, snapshot)
                 else:
                     canonical = next(name for name, candidate in projects.items() if candidate is project)
                     legacy = project.path if resolve_project(projects, project.path) is project else None
@@ -1310,16 +1310,18 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None):
                               and project.publication == "manual" and project.gitlab.write_token):
                             next_status = "publish_pending"
                         if action in {"code", "context_cancel"} and user == owner:
-                            context_answer = True
                             if status == "cancelled":
                                 answer = translate("callback.already_cancelled")
+                                category = "queue_cancelled"
                                 clear_context_buttons = (chat, project, iid)
                             elif status == "git_pending" and snapshot.get("confirmed_without_task"):
                                 answer = (translate("callback.code_running") if running
                                           else translate("callback.code_waiting"))
+                                category = "code_only"
                                 clear_context_buttons = (chat, project, iid)
                             elif snapshot.get("confirmed_without_task"):
                                 answer = translate("callback.code_confirmed")
+                                category = "code_only"
                                 clear_context_buttons = (chat, project, iid)
                         if next_status:
                             updated = db.execute("""UPDATE review_jobs SET status=?, user_id=?, notice=0
@@ -1332,24 +1334,24 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None):
                                            (json.dumps(snapshot, ensure_ascii=False), job_id))
                                 if next_status == "cancelled":
                                     answer = translate("callback.cancelled")
+                                    category = "queue_cancelled"
                                     clear_context_buttons = (chat, project, iid)
                                 elif action == "code":
                                     answer = translate("callback.code_enqueued")
+                                    category = "code_only"
                                     clear_context_buttons = (chat, project, iid)
                                 else:
                                     db.execute("UPDATE review_jobs SET publish_message_id=? WHERE update_id=?",
                                                (query["message"].get("message_id"), job_id))
                                     answer = translate("callback.action_enqueued")
-                                    completed = True
+                                    category = "publish_enqueued"
                             elif action == "code":
                                 answer = translate("callback.mr_busy")
+                                category = "duplicate"
     try:
-        response = answer
-        if not context_answer:
-            response = voiced(answer, dialogue if completed else None,
-                              category="result" if completed else "callback_error")
-            intro, _, facts = response.partition("\n\n")
-            response = f"{intro[:198 - len(facts)]}\n\n{facts}"
+        response = voiced(answer, category=category)
+        if len(response) > 200:
+            response = answer
         telegram(token, "answerCallbackQuery", callback_query_id=query["id"], text=response)
     except (OSError, RuntimeError):
         logger.warning("Telegram callback acknowledgement failed")

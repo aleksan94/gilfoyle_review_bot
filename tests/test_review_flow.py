@@ -8,7 +8,7 @@ from urllib.error import HTTPError
 
 from agent_review import AgentReviewer, ReviewExportError, reconcile_findings, screening_reason, validate_review
 from bot import (
-    StaleReview, context_prompt, enqueue, handle_callback, load_context, open_queue, permits, publish,
+    VOICE, StaleReview, context_prompt, enqueue, handle_callback, load_context, open_queue, permits, publish,
     review_buttons, review_markdown, review_provenance, review_summary, save, task_status, work_once,
 )
 from gitlab import GitLab, find_task_keys
@@ -207,26 +207,36 @@ class FlowTests(unittest.TestCase):
         enqueue(db, 4, -10, 17, key, "7")
         work()
         callback("context_cancel:4")
-        self.assertEqual(telegram.call_args_list[-2].kwargs["text"], "Ревью отменено.")
+        intro, facts = telegram.call_args_list[-2].kwargs["text"].split("\n\n")
+        self.assertIn(intro, VOICE["queue_cancelled"])
+        self.assertEqual(facts, "Ревью отменено.")
         self.assertEqual(telegram.call_args.args[1], "editMessageReplyMarkup")
         self.assertEqual(telegram.call_args.kwargs["reply_markup"]["inline_keyboard"],
                          [[{"text": "MR !7", "url": gitlab.link.return_value}]])
         callback("context_cancel:4")
-        self.assertEqual(telegram.call_args_list[-2].kwargs["text"], "Ревью уже отменено.")
+        intro, facts = telegram.call_args_list[-2].kwargs["text"].split("\n\n")
+        self.assertIn(intro, VOICE["queue_cancelled"])
+        self.assertEqual(facts, "Ревью уже отменено.")
         callback("code:4")
         self.assertEqual(status(4), "cancelled")
 
         enqueue(db, 5, -10, 17, key, "7")
         work()
         callback("code:5")
-        self.assertEqual(telegram.call_args_list[-2].kwargs["text"], "Ревью без задачи поставлено в очередь.")
+        intro, facts = telegram.call_args_list[-2].kwargs["text"].split("\n\n")
+        self.assertIn(intro, VOICE["code_only"])
+        self.assertEqual(facts, "Ревью без задачи поставлено в очередь.")
         self.assertEqual(telegram.call_args.args[1], "editMessageReplyMarkup")
         callback("code:5")
-        self.assertEqual(telegram.call_args_list[-2].kwargs["text"], "Ревью без задачи уже в очереди.")
+        intro, facts = telegram.call_args_list[-2].kwargs["text"].split("\n\n")
+        self.assertIn(intro, VOICE["code_only"])
+        self.assertEqual(facts, "Ревью без задачи уже в очереди.")
         with db:
             db.execute("UPDATE review_jobs SET running=1 WHERE update_id=5")
         callback("code:5")
-        self.assertEqual(telegram.call_args_list[-2].kwargs["text"], "Ревью без задачи уже выполняется.")
+        intro, facts = telegram.call_args_list[-2].kwargs["text"].split("\n\n")
+        self.assertIn(intro, VOICE["code_only"])
+        self.assertEqual(facts, "Ревью без задачи уже выполняется.")
         self.assertEqual(status(5), "git_pending")
         saved = db.execute("SELECT snapshot FROM gitlab_results WHERE update_id=5").fetchone()[0]
         self.assertIn('"confirmed_without_task": true', saved)
@@ -339,6 +349,9 @@ class FlowTests(unittest.TestCase):
             call = telegram.call_args_list[0]
             self.assertEqual(call.args, ("token", "sendDocument"))
             self.assertEqual(call.kwargs["message_thread_id"], 8)
+            intro, facts = telegram.call_args_list[1].kwargs["text"].split("\n\n")
+            self.assertIn(intro, VOICE["report_sent"])
+            self.assertIn("отправлен", facts.lower())
             filename, report = call.kwargs["document"]
             self.assertEqual(filename, "review-mr-7.md")
             for text in ("Всего замечаний по ревью: 2", "new.py:4", "old.py:4", "  fix"):
@@ -348,6 +361,9 @@ class FlowTests(unittest.TestCase):
             self.assertEqual([call.args[1] for call in telegram.call_args_list], ["answerCallbackQuery"])
             project.publication = "manual"
             handle_callback(db, "token", {**query, "data": "publish:21"}, {key: project}, {17}, {-10})
+            intro, facts = telegram.call_args.kwargs["text"].split("\n\n")
+            self.assertIn(intro, VOICE["publish_enqueued"])
+            self.assertEqual(facts, "Действие добавлено в очередь.")
             self.assertEqual(db.execute("SELECT status FROM review_jobs").fetchone(), ("publish_pending",))
             for status, callbacks in (("publish_failed", ["report:21", "publish:21"]),
                                       ("published", ["report:21"])):

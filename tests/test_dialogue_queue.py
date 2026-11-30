@@ -96,7 +96,9 @@ class DialogueQueueTest(unittest.TestCase):
                                 self.projects, self.users, self.chats, "review_bot")
         self.assertEqual(self.db.execute("SELECT mr_iid, status FROM review_jobs WHERE update_id=3").fetchone(),
                          ("524", "pending"))
-        self.assertEqual(notify.call_args.args[2], "MR !524 · Поставил в очередь.")
+        intro, facts = notify.call_args.args[2].split("\n\n")
+        self.assertIn(intro, bot.VOICE["enqueued"])
+        self.assertEqual(facts, "MR !524 · Поставил в очередь.")
         self.assertEqual(self.dialogue.decide.call_args.args[0]["history"][0][0], f"Проверь {target}")
         self.dialogue.style.assert_not_called()
 
@@ -145,7 +147,11 @@ class DialogueQueueTest(unittest.TestCase):
         self.dialogue.limits.update(user_jobs=2, total_jobs=10)
         self.project.gitlab.snapshot.return_value = {}
         self.assertEqual(bot.enqueue(self.db, 1, -10, 1, self.key, "7"), "ready")
-        self.assertEqual(self.request(1, "review", "!8"), ("MR !8 · Поставил в очередь.", []))
+        answer, buttons = self.request(1, "review", "!8")
+        intro, facts = answer.split("\n\n")
+        self.assertIn(intro, bot.VOICE["enqueued"])
+        self.assertEqual(facts, "MR !8 · Поставил в очередь.")
+        self.assertEqual(buttons, [])
         with patch.object(bot, "task_status", return_value="tracker_pending"), patch.object(bot, "notify") as notify:
             bot.work_once(self.db, self.projects, "token", self.users, self.chats)
             notify.assert_called_once()
