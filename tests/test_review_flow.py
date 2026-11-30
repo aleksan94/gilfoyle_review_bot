@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 
 from agent_review import AgentReviewer, ReviewExportError, reconcile_findings, screening_reason, validate_review
 from bot import (
-    VOICE, StaleReview, context_prompt, enqueue, handle_callback, load_context, open_queue, permits, publish,
+    VOICE, StaleReview, context_prompt, enqueue, handle_callback, load_context, make_reviewer, open_queue, permits, publish,
     review_buttons, review_markdown, review_provenance, review_summary, save, task_status, work_once,
 )
 from gitlab import GitLab, find_task_keys
@@ -29,6 +29,32 @@ def snapshot():
         }],
         "publication_key": "f" * 32,
     }
+
+
+class ReviewTokenSettingsTest(unittest.TestCase):
+    def test_agent_engines_share_model_independent_defaults_and_route_overrides(self):
+        for engine in ("pr-agent", "opencode"):
+            with self.subTest(engine=engine):
+                endpoint = "https://example.test/v1/chat/completions"
+                default = make_reviewer(endpoint, "custom-model", "test", engine, {"deep_model": "deep"})
+                for model in ("custom-model", "deep"):
+                    self.assertEqual(default.model_limits(model), {"context": 96_000, "output": 65_536})
+                configured = make_reviewer(endpoint, "custom-model", "test", engine, {
+                    "context": "200000", "output": "40000", "deep_model": "deep", "deep_output": 60_000,
+                })
+                self.assertEqual(configured.model_limits("custom-model"), {"context": 200_000, "output": 40_000})
+                self.assertEqual(configured.model_limits("deep"), {"context": 200_000, "output": 60_000})
+
+    def test_python_review_uses_the_configured_output_budget_on_its_first_request(self):
+        reviewer = make_reviewer("https://example.test/v1/chat/completions", "custom-model", "test", "python", {
+            "context": "200000", "output": "40000",
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(reviewer, "complete", return_value={
+                "finish_reason": "stop", "message": {"content": "Готово"},
+            }) as complete:
+                self.assertEqual(reviewer.review_with_files(Path(tmp), {}, "python-review"), "Готово")
+        self.assertEqual(complete.call_args.args[3], 40_000)
 
 
 def agent_response():
@@ -568,6 +594,7 @@ class ReviewRoutingTest(unittest.TestCase):
 
     def test_requirements_read_beyond_sixteen_and_keep_grounded_checkpoint_on_final_failure(self):
         self.reviewer.deep_model = None
+        self.reviewer.output = 48_000
         self.saved["task_context"] = {"description": "Создать черновик. Запретить запуск."}
         result = checked(self.saved, failed=1)
         result.update(usage={}, requests=2, requirements=[
@@ -603,6 +630,7 @@ class ReviewRoutingTest(unittest.TestCase):
 
         self.assertEqual(read.call_count, 20)
         first, second, final = complete.call_args_list
+        self.assertEqual([call.args[3] for call in complete.call_args_list], [48_000] * 3)
         self.assertEqual(first.kwargs["deadline"], second.kwargs["deadline"])
         self.assertGreater(final.kwargs["deadline"], second.kwargs["deadline"])
         self.assertFalse(final.args[1])

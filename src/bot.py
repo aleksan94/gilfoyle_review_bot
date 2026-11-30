@@ -178,7 +178,8 @@ def configure_reviewer():
         "prompt_file": os.getenv("REVIEW_PROMPT_FILE"),
         "image_model": os.getenv("REVIEW_IMAGE_MODEL"),
         "deep_model": os.getenv("REVIEW_DEEP_MODEL"),
-        **{name: value for name in OPENCODE_TOKEN_SETTINGS
+        "reasoning_effort": os.getenv("REVIEW_REASONING_EFFORT", "").strip() or None,
+        **{name: value for name in REVIEW_TOKEN_SETTINGS
            if (value := os.getenv("REVIEW_" + name.upper(), "").strip())},
         **{name: int(os.environ["REVIEW_" + name.upper()]) for name in (*REVIEW_LIMITS, "deep_ai_timeout")
            if "REVIEW_" + name.upper() in os.environ},
@@ -213,7 +214,7 @@ def secret(path):
 
 REVIEW_LIMITS = {"timeout": (1200, 1, 7200), "ai_timeout": (300, 1, 1800), "retries": (0, 0, 10)}
 
-OPENCODE_TOKEN_SETTINGS = ("context", "output", "deep_context", "deep_output")
+REVIEW_TOKEN_SETTINGS = ("context", "output", "deep_context", "deep_output")
 
 
 def make_reviewer(endpoint, model, token, engine, values=None):
@@ -227,16 +228,27 @@ def make_reviewer(endpoint, model, token, engine, values=None):
     deep_model = (values.get("deep_model") or "").strip() or None
     if deep_model and (engine == "python" or deep_model == model):
         raise ValueError(translate("error.deep_model_config"))
+    tokens = {}
+    for name in REVIEW_TOKEN_SETTINGS:
+        if name in values:
+            value = values[name]
+            if isinstance(value, str) and value.isascii() and value.isdecimal():
+                value = int(value)
+            if type(value) is not int or value < 1:
+                raise ValueError(translate("error.review_token_limit", name=name))
+            tokens[name] = value
     if engine == "python":
-        return Reviewer(endpoint, model, token)
+        return Reviewer(endpoint, model, token, **{
+            name + "_tokens": tokens[name] for name in ("context", "output") if name in tokens
+        })
     limits = {name: setting(values, name, *bounds) for name, bounds in REVIEW_LIMITS.items()}
     deep_ai_timeout = setting(values, "deep_ai_timeout", *REVIEW_LIMITS["ai_timeout"]) if "deep_ai_timeout" in values else None
     reviewer_class = OpenCodeReviewer if engine == "opencode" else AgentReviewer
-    if engine == "opencode":
-        limits["token_settings"] = {name: values[name] for name in OPENCODE_TOKEN_SETTINGS if name in values}
+    if engine == "pr-agent" and values.get("reasoning_effort") is not None:
+        limits["reasoning_effort"] = values["reasoning_effort"]
     return reviewer_class(endpoint, model, token, prompt_file=values.get("prompt_file"),
                           image_model=values.get("image_model"), deep_model=deep_model,
-                          deep_ai_timeout=deep_ai_timeout, **limits)
+                          deep_ai_timeout=deep_ai_timeout, **limits, **tokens)
 
 
 def configure_projects(root, config=None):

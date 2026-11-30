@@ -27,11 +27,13 @@ token_file = "/run/secrets/review-api-token"
 # timeout = 900
 # ai_timeout = 180
 # deep_ai_timeout = 600
-# Лимиты OpenCode в токенах.
-# context = 1000000
-# output = 32000
-# deep_context = 1000000
-# deep_output = 32000
+# Общие лимиты окна и вывода в токенах.
+# context = 96000
+# output = 65536
+# Углублённый маршрут наследует основные лимиты.
+# deep_context = 96000
+# deep_output = 65536
+# reasoning_effort = "low" # PR-Agent
 # retries = 1
 
 [[projects]]

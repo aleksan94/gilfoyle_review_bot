@@ -6,10 +6,13 @@ import os
 import re
 import sys
 from copy import copy
+from contextvars import ContextVar
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
+
+import httpx
 
 from pr_agent.algo import pr_processing
 from pr_agent.algo.ai_handlers import litellm_ai_handler
@@ -37,7 +40,12 @@ def main():
     concurrency = asyncio.Semaphore(3)
     render_patch = pr_processing.decouple_and_convert_to_hunks_with_lines_numbers
     chat_completion = litellm_ai_handler.LiteLLMAIHandler.chat_completion
+    acompletion = litellm_ai_handler.LiteLLMAIHandler._acompletion
+    generation = json.loads(os.environ.get("REVIEW_AGENT_GENERATION", "{}"))
     requests = itertools.count(1)
+    http_attempts = itertools.count(1)
+    current_request = ContextVar("model_request", default=None)
+    send = httpx.AsyncClient.send
     settings = get_settings()
     if settings.config.get("num_retries") == 0:
         litellm_ai_handler.MODEL_RETRIES = 1
@@ -54,6 +62,59 @@ def main():
         with open(progress_path, "a", encoding="utf-8") as stream:
             stream.write(message + "\n")
 
+    async def configured_completion(handler, *args, **kwargs):
+        if "max_tokens" in generation:
+            kwargs["max_tokens"] = generation["max_tokens"]
+        if "reasoning_effort" in generation:
+            kwargs["extra_body"] = {**(kwargs.get("extra_body") or {}),
+                                    "reasoning_effort": generation["reasoning_effort"]}
+        return await acompletion(handler, *args, **kwargs)
+
+    async def send_completion(client, request, **kwargs):
+        number = current_request.get()
+        if number is None or request.method != "POST" or not request.url.path.endswith("/chat/completions"):
+            return await send(client, request, **kwargs)
+
+        attempt = next(http_attempts)
+        started = monotonic()
+        prefix = f"model_request={number} http_attempt={attempt}"
+        phase = "dispatch"
+        proxy_connect = False
+        timeout = request.extensions.setdefault("timeout", client.timeout.as_dict())
+        for name, limit in {"connect": 15, "pool": 15, "write": 30, "read": 300}.items():
+            value = timeout.get(name)
+            timeout[name] = limit if value is None else min(value, limit)
+        previous_trace = request.extensions.get("trace")
+
+        async def trace(event, info):
+            nonlocal phase, proxy_connect
+            if event.endswith(".send_request_headers.started"):
+                proxy_connect = info["request"].method == b"CONNECT"
+            if not proxy_connect and event.endswith(".send_request_body.complete"):
+                phase = "request_sent"
+                progress(f"{prefix} http={phase} seconds={monotonic() - started:.1f}")
+            if event.endswith(".receive_response_headers.complete"):
+                # HTTP/2 returns (status, headers), HTTP/1.1 includes version and reason.
+                status = info["return_value"][0 if event.startswith("http2.") else 1]
+                phase = "proxy_headers" if proxy_connect else "response_headers"
+                progress(f"{prefix} http={phase} status_code={status} seconds={monotonic() - started:.1f}")
+            if previous_trace is not None:
+                await previous_trace(event, info)
+
+        request.extensions["trace"] = trace
+        progress(f"{prefix} http={phase}")
+        try:
+            return await send(client, request, **kwargs)
+        except httpx.HTTPError as exc:
+            progress(f"{prefix} http=failed phase={phase} error_type={type(exc).__name__} "
+                     f"seconds={monotonic() - started:.1f}")
+            raise
+        finally:
+            if previous_trace is None:
+                request.extensions.pop("trace", None)
+            else:
+                request.extensions["trace"] = previous_trace
+
     async def log_completion(handler, *args, **kwargs):
         request = next(requests)
         started = monotonic()
@@ -66,6 +127,7 @@ def main():
             heartbeat = loop.call_later(30, log_waiting)
 
         heartbeat = loop.call_later(30, log_waiting)
+        token = current_request.set(request)
         try:
             result = await chat_completion(handler, *args, **kwargs)
         except Exception as exc:
@@ -73,6 +135,7 @@ def main():
                      f"error_type={type(exc).__name__}")
             raise
         finally:
+            current_request.reset(token)
             heartbeat.cancel()
         progress(f"model_request={request} status=completed seconds={monotonic() - started:.1f}")
         return result
@@ -166,6 +229,9 @@ def main():
     PRReviewer._prepare_pr_review = prepare_with_coverage
     PRReviewer._review_chunk = bounded_review_chunk
     litellm_ai_handler.LiteLLMAIHandler.chat_completion = log_completion
+    if generation:
+        litellm_ai_handler.LiteLLMAIHandler._acompletion = configured_completion
+    httpx.AsyncClient.send = send_completion
     return run(args)
 
 

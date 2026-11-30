@@ -23,28 +23,6 @@ READ_TOOLS = ("read", "grep", "glob")
 
 
 class OpenCodeReviewer(AgentReviewer):
-    def __init__(self, endpoint, model, token, *, token_settings=None, **kwargs):
-        super().__init__(endpoint, model, token, **kwargs)
-        self.token_settings = {}
-        for name, value in (token_settings or {}).items():
-            if isinstance(value, str) and value.isascii() and value.isdecimal():
-                value = int(value)
-            if type(value) is not int or value < 1:
-                raise ValueError(translate("error.opencode_token_limit", name=name))
-            self.token_settings[name] = value
-
-    def model_limits(self, model):
-        endpoint = urlsplit(self.endpoint)
-        on_go = endpoint.hostname == "opencode.ai" and endpoint.path in {
-            "/inference/go/openai/v1/chat/completions", "/zen/go/v1/chat/completions",
-        }
-        context = 1_000_000 if on_go and model in {"deepseek-v4.1-flash", "glm-5.3"} else 96_000
-        prefix = "deep_" if model == self.deep_model else ""
-        return {
-            "context": self.token_settings.get(prefix + "context", context),
-            "output": self.token_settings.get(prefix + "output", 32_000),
-        }
-
     def review(self, gitlab, snapshot, project, *, checkout, cancelled=lambda: False, job_id=None, checkpoint=None):
         if cancelled():
             raise ReviewError(translate("error.cancelled"))

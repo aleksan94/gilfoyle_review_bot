@@ -16,10 +16,9 @@ from prompt_loader import PROMPTS_DIR, load_prompt
 
 
 MAX_FILE_BYTES = 512_000
-MAX_CONTEXT_BYTES = 160_000
+DEFAULT_CONTEXT = 96_000
 MAX_TOOL_CALLS = 16
-INITIAL_OUTPUT_TOKENS = 4000
-RETRY_OUTPUT_TOKENS = 12000
+DEFAULT_OUTPUT = 65536
 MODEL_TIMEOUT = 90
 FINAL_MODEL_TIMEOUT = 180
 MAX_EVIDENCE_BYTES = 80_000
@@ -154,7 +153,10 @@ class ReviewFiles:
 
 
 class Reviewer:
-    def __init__(self, endpoint, model, token):
+    def __init__(self, endpoint, model, token, *, context_tokens=DEFAULT_CONTEXT, output_tokens=DEFAULT_OUTPUT):
+        # Reserve room for the response and use UTF-8 bytes as a conservative input estimate.
+        self.input_byte_budget = context_tokens - output_tokens
+        self.output_tokens = output_tokens
         self.endpoint = endpoint
         self.model = model
         self.token = token
@@ -237,7 +239,7 @@ class Reviewer:
             return self.review_requirements(checkout, context, cancelled, deadline, evidence, checkpoints)
         context = dict(context)
         content = json.dumps(context, ensure_ascii=False)
-        if len(content.encode()) > MAX_CONTEXT_BYTES:
+        if len(content.encode()) > self.input_byte_budget:
             raise ReviewError(translate("error.context_too_large"))
         instructions = load_prompt(prompt)
         messages = [
@@ -250,7 +252,7 @@ class Reviewer:
         if evidence is None:
             evidence = []
         final_messages = None
-        output_tokens = INITIAL_OUTPUT_TOKENS
+        retried_empty = False
         try:
             while True:
                 if cancelled():
@@ -258,24 +260,22 @@ class Reviewer:
                 allow_tools = calls_used < MAX_TOOL_CALLS
                 if not allow_tools and final_messages is None:
                     logger.info("Review reached the file request limit; requesting final text")
-                    output_tokens = RETRY_OUTPUT_TOKENS
                     context["repository_evidence"] = evidence
                     final_instructions = load_prompt("python-review-final")
                     final_messages = [
                         {"role": "system", "content": f"{instructions}\n\n{final_instructions}"},
                         {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
                     ]
+                request_messages = messages if allow_tools else final_messages
+                if len(json.dumps(request_messages, ensure_ascii=False).encode()) > self.input_byte_budget:
+                    raise ReviewError(translate("error.context_too_large"))
                 choice = self.complete(
-                    messages if allow_tools else final_messages, allow_tools, session_id, output_tokens,
+                    request_messages, allow_tools, session_id, self.output_tokens,
                     deadline=deadline,
                 )
                 answer = choice["message"]
                 reason = choice["finish_reason"]
                 if reason == "length":
-                    if output_tokens == INITIAL_OUTPUT_TOKENS:
-                        logger.info("Review hit the model output limit after %s tool calls; retrying", calls_used)
-                        output_tokens = RETRY_OUTPUT_TOKENS
-                        continue
                     raise ReviewError(translate("error.model_output_limit"))
                 calls = answer.get("tool_calls") or []
                 result = answer.get("content")
@@ -291,9 +291,9 @@ class Reviewer:
                         return result.strip()
                     if reason == "content_filter":
                         raise ReviewError(translate("error.model_filter"))
-                    if reason == "stop" and output_tokens == INITIAL_OUTPUT_TOKENS:
+                    if reason == "stop" and not retried_empty:
                         logger.info("Review returned empty final text after %s tool calls; retrying", calls_used)
-                        output_tokens = RETRY_OUTPUT_TOKENS
+                        retried_empty = True
                         continue
                     logger.warning("Review stopped without final text: finish_reason=%r, tool_calls_used=%s",
                                    reason, calls_used)
@@ -337,7 +337,7 @@ class Reviewer:
         ]
         base_size = len(json.dumps(final_messages, ensure_ascii=False).encode())
         # The context is encoded twice in the wire payload (first as message text).
-        evidence_budget = min(MAX_EVIDENCE_BYTES, MAX_CONTEXT_BYTES - base_size)
+        evidence_budget = min(MAX_EVIDENCE_BYTES, self.input_byte_budget - base_size)
         evidence_bytes = 0
         if evidence_budget <= 0:
             raise ReviewError(translate("error.context_too_large"))
@@ -357,7 +357,7 @@ class Reviewer:
             if cancelled():
                 raise ReviewError(translate("error.cancelled"))
             try:
-                choice = self.complete(messages, True, session_id, RETRY_OUTPUT_TOKENS,
+                choice = self.complete(messages, True, session_id, self.output_tokens,
                                        operation="requirements_review", deadline=read_deadline)
                 answer, calls = self.requirements_response(choice)
             except ReviewError as exc:
@@ -417,7 +417,7 @@ class Reviewer:
                         len(cache), len(evidence), len(checkpoints), evidence_bytes)
             if monotonic() >= read_deadline:
                 break
-            if len(json.dumps(messages, ensure_ascii=False).encode()) >= MAX_CONTEXT_BYTES:
+            if len(json.dumps(messages, ensure_ascii=False).encode()) >= self.input_byte_budget:
                 stop = "context"
                 break
             if not progress and (stalled_round or not new_request):
@@ -429,7 +429,9 @@ class Reviewer:
             raise ReviewError(translate("error.cancelled"))
         logger.info("Requirements final response requested: reason=%s remaining=%.1fs", stop, deadline - monotonic())
         final_messages[1]["content"] = json.dumps(final_context, ensure_ascii=False)
-        choice = self.complete(final_messages, False, session_id, RETRY_OUTPUT_TOKENS,
+        if len(json.dumps(final_messages, ensure_ascii=False).encode()) > self.input_byte_budget:
+            raise ReviewError(translate("error.context_too_large"))
+        choice = self.complete(final_messages, False, session_id, self.output_tokens,
                                operation="requirements_review", deadline=deadline)
         answer, _ = self.requirements_response(choice, allow_tools=False)
         return answer["content"]

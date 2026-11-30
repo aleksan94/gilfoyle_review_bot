@@ -16,7 +16,7 @@ from uuid import uuid4
 from localization import translate
 from process_logs import model_request
 from prompt_loader import load_prompt
-from review import ReviewError, Reviewer
+from review import DEFAULT_CONTEXT, DEFAULT_OUTPUT, ReviewError, Reviewer
 
 
 VERSION = "0.50.0"
@@ -290,7 +290,8 @@ def reconcile_findings(result, candidates, batches):
 
 class AgentReviewer:
     def __init__(self, endpoint, model, token, *, prompt_file=None, timeout=1200, ai_timeout=300, retries=0, image_model=None,
-                 deep_model=None, deep_ai_timeout=None):
+                 deep_model=None, deep_ai_timeout=None, context=DEFAULT_CONTEXT, deep_context=None,
+                 output=DEFAULT_OUTPUT, deep_output=None, reasoning_effort="low"):
         self.instructions = "\n\n".join((load_prompt("review", prompt_file), load_prompt("agent-review-format"),
                                          load_prompt("agent-regressions")))
         self.timeout = timeout
@@ -300,9 +301,27 @@ class AgentReviewer:
         self.model = model
         self.deep_model = deep_model
         self.deep_ai_timeout = ai_timeout if deep_ai_timeout is None else deep_ai_timeout
+        if reasoning_effort not in ("low", "high", "max"):
+            raise ValueError(translate("error.review_reasoning_effort"))
+        self.reasoning_effort = reasoning_effort
+        self.context = context
+        self.deep_context = context if deep_context is None else deep_context
+        self.output = output
+        self.deep_output = output if deep_output is None else deep_output
         self.token = token
         self.image_model = image_model or model
         self.publication_reviewer = Reviewer(endpoint, model, token)
+
+    def model_limits(self, model):
+        if model == self.deep_model:
+            return {"context": self.deep_context, "output": self.deep_output}
+        return {"context": self.context, "output": self.output}
+
+    def generation_settings(self, model):
+        return {
+            "max_tokens": self.model_limits(model)["output"],
+            "reasoning_effort": self.reasoning_effort,
+        }
 
     def find_duplicate(self, body, position, candidates):
         return self.publication_reviewer.find_duplicate(body, position, candidates)
@@ -353,13 +372,16 @@ class AgentReviewer:
 
     def verify_requirements(self, checkout, snapshot, result, model, cancelled, job_id):
         started = monotonic()
-        logger.info("job=%s requirements review started: model=%s", job_id, model)
+        limits = self.model_limits(model)
+        logger.info("job=%s requirements review started: model=%s max_completion_tokens=%s",
+                    job_id, model, limits["output"])
         evidence = []
         checkpoints = []
         failed = False
         initial = {row["criterion"]: row for row in result["requirements"]}
         try:
-            answer = Reviewer(self.endpoint, model, self.token).review_with_files(
+            answer = Reviewer(self.endpoint, model, self.token, context_tokens=limits["context"],
+                              output_tokens=limits["output"]).review_with_files(
                 checkout, {
                     "head_sha": snapshot["diff_refs"]["head_sha"],
                     "task_context": snapshot["task_context"],
@@ -458,6 +480,8 @@ class AgentReviewer:
             raise ReviewError(translate("error.agent_stale"))
         started = monotonic()
         ai_timeout = self.deep_ai_timeout if model == self.deep_model else self.ai_timeout
+        generation = self.generation_settings(model)
+        context_tokens = self.model_limits(model)["context"]
         with TemporaryDirectory(prefix="review-agent-") as workdir:
             directory = Path(workdir)
             source = directory / "snapshot.json"
@@ -470,6 +494,8 @@ class AgentReviewer:
             env = {name: os.environ[name] for name in names if name in os.environ}
             env.update({
                 "HOME": workdir, "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+                "DISABLE_AIOHTTP_TRANSPORT": "True",
+                "REVIEW_AGENT_GENERATION": json.dumps(generation),
                 "CONFIG__GIT_PROVIDER": "gitlab", "CONFIG__PUBLISH_OUTPUT": "false",
                 "CONFIG__USE_REPO_SETTINGS_FILE": "false", "CONFIG__PROPAGATE_TOOL_ERRORS": "true",
                 "CONFIG__REPO_CONTEXT_FILES": "[]", "PR_REVIEWER__REQUIRE_TICKET_ANALYSIS_REVIEW": "false",
@@ -479,7 +505,8 @@ class AgentReviewer:
                 "PR_REVIEWER__ENABLE_LARGE_PR_CHUNKING": "true",
                 "PR_REVIEWER__MAX_NUMBER_OF_CALLS": "8",
                 "CONFIG__MODEL": "openai/" + model, "CONFIG__FALLBACK_MODELS": "[]",
-                "CONFIG__CUSTOM_MODEL_MAX_TOKENS": "96000", "CONFIG__MAX_MODEL_TOKENS": "96000", "CONFIG__NUM_RETRIES": str(self.retries),
+                "CONFIG__CUSTOM_MODEL_MAX_TOKENS": str(context_tokens), "CONFIG__MAX_MODEL_TOKENS": str(context_tokens),
+                "CONFIG__NUM_RETRIES": str(self.retries),
                 "CONFIG__AI_TIMEOUT": str(ai_timeout), "PR_REVIEWER__REQUIRE_MERGE_RECOMMENDATION": "true",
                 "PR_REVIEWER__EXTRA_INSTRUCTIONS": self.instructions,
                 "GITLAB__URL": gitlab.base_url.removesuffix("/api/v4"), "GITLAB__AUTH_TYPE": "private_token",
@@ -487,7 +514,9 @@ class AgentReviewer:
                 "OPENAI__API_BASE": self.endpoint.removesuffix("/chat/completions"),
             })
             if urlsplit(self.endpoint).hostname == "opencode.ai":
-                env["LITELLM__EXTRA_HEADERS"] = json.dumps({"X-OpenCode-Session": str(uuid4())})
+                env["LITELLM__EXTRA_HEADERS"] = json.dumps({
+                    "User-Agent": "review-bot/1.0", "X-OpenCode-Session": str(uuid4()),
+                })
             if task := snapshot.get("task_context"):
                 artifact = directory / "tracker.json"
                 content = json.dumps({
@@ -509,6 +538,7 @@ class AgentReviewer:
                 snapshot.get("description"), content if task else None, self.instructions,
                 env.get("ARTIFACTS__ARTIFACT_INSTRUCTIONS"), load_prompt("agent-template-replacements",
                     Path(__file__).resolve().parents[1] / "prompts" / "agent-template-replacements.json"),
+                generation,
             ], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
             checkpoints = directory / "chunks"
             checkpoints.mkdir()
@@ -532,9 +562,9 @@ class AgentReviewer:
                     snapshot["review_chunks"] = {"fingerprint": fingerprint, "chunks": chunks}
                     if checkpoint is not None:
                         checkpoint()
-            logger.info("job=%s engine=PR-Agent version=%s model=%s diff_bytes=%s tracker_bytes=%s",
+            logger.info("job=%s engine=PR-Agent version=%s model=%s diff_bytes=%s tracker_bytes=%s generation=%s",
                         job_id, VERSION, model, source.stat().st_size,
-                        artifact.stat().st_size if task else 0)
+                        artifact.stat().st_size if task else 0, generation)
             try:
                 child_log = directory / "runner.log"
                 progress_path = directory / "progress.log"
