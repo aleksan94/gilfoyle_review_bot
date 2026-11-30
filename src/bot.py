@@ -116,7 +116,7 @@ def voiced(facts, dialogue=None, *, category="result", context=None):
         except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError, AttributeError) as exc:
             logger.warning("Dialogue style failed: %s", exc.code if isinstance(exc, HTTPError)
                            else type(exc).__name__)
-    return f"{choice(VOICE[category])}\n\n{facts}"
+    return f"{choice(VOICE[category])}\n\n{facts}" if category else facts
 
 
 def failure_voice(exc):
@@ -762,12 +762,22 @@ def review_markdown(snapshot, status, counts, link, iid, tracker_host):
 def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, started, dialogue=None):
     logger.info("Telegram notice started: job=%s mr=%s status=%s", job_id, iid, status)
     buttons = []
+    style_context = None
     if status in CONTEXT_WAIT:
         text = context_prompt(snapshot)
         buttons = [[{"text": translate("button.code_only"), "callback_data": f"code:{job_id}"},
                     {"text": translate("button.cancel_review"), "callback_data": f"context_cancel:{job_id}"}]]
     elif status in {"awaiting_publish", "publish_failed", "publish_stale", "published", "analysis_only"}:
         text = review_summary(snapshot, status, *publication_counts(db, job_id))
+        findings = snapshot["review"]["findings"]
+        severity_order = {"critical": 0, "major": 1, "unknown": 2, "minor": 3}
+        finding = min(findings, key=lambda item: severity_order.get(item["severity"], 4), default=None)
+        style_context = {"review": {"status": status}}
+        if finding:
+            style_context["review"]["finding"] = {
+                "title": " ".join(finding["title"].split())[:300],
+                "severity": finding["severity"],
+            }
         text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru")
         if error:
             text += f" {error}"
@@ -787,7 +797,8 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
     params = {"reply_markup": {"inline_keyboard": buttons}} if buttons else {}
     category = "access" if status == "denied" else status if status in VOICE else "result"
     message = voiced(translate("queue.notice", label=label, text=text, elapsed=chartime(started)),
-                     dialogue, category=category)
+                     dialogue, category=None if style_context and category == "result" else category,
+                     context=style_context)
     if notify(token, chat, message, **params):
         with db:
             db.execute("UPDATE review_jobs SET notice=0 WHERE update_id=? AND status=?", (job_id, status))

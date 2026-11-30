@@ -72,8 +72,8 @@ class Dialogue:
 
     def style(self, facts, context=None):
         data = {"facts": facts}
-        if context is not None:
-            data["message"] = context["message"]
+        if context:
+            data.update({key: context[key] for key in ("message", "review") if key in context})
         return self.request(
             load_prompt("dialog-style"),
             data, self.limits["style_timeout"], operation="telegram_style",
