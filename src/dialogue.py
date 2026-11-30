@@ -98,13 +98,19 @@ class Dialogue:
                 time.sleep(1)
 
 
+def dialogue_admin_ids(config):
+    values = (config or {}).get("dialog", {})
+    if "admin_ids" in values:
+        return set(values["admin_ids"])
+    return {int(value) for value in os.getenv("DIALOG_ADMIN_IDS", "").split(",") if value.strip()}
+
+
 def configure_dialogue(config):
     values = config.get("dialog") if config else None
     if values is None and os.getenv("DIALOG_MODEL"):
         values = {"model": os.environ["DIALOG_MODEL"], "url": os.environ["DIALOG_API_URL"],
                   "token_file": os.getenv("DIALOG_TOKEN_FILE", "/run/secrets/dialog-token"),
-                  "prompt_file": os.getenv("DIALOG_PROMPT_FILE"),
-                  "admin_ids": [int(value) for value in os.getenv("DIALOG_ADMIN_IDS", "").split(",") if value.strip()]}
+                  "prompt_file": os.getenv("DIALOG_PROMPT_FILE")}
         values.update({name: int(os.environ["DIALOG_" + name.upper()])
                        for name in LIMITS if "DIALOG_" + name.upper() in os.environ})
-    return Dialogue(values) if values is not None else None
+    return Dialogue({**values, "admin_ids": dialogue_admin_ids(config)}) if values is not None else None

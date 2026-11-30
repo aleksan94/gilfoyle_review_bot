@@ -405,7 +405,7 @@ class FlowTests(unittest.TestCase):
             handle_callback(db, "token", {**query, "data": "publish:21"}, {key: project}, {17}, {-10})
             self.assertEqual(db.execute("SELECT status FROM review_jobs").fetchone(), ("awaiting_publish",))
             telegram.reset_mock()
-            handle_callback(db, "token", query, {key: project}, {17}, {-10})
+            handle_callback(db, "token", query, {key: project}, {18}, {-10})
             call = telegram.call_args_list[0]
             self.assertEqual(call.args, ("token", "sendDocument"))
             self.assertEqual(call.kwargs["message_thread_id"], 8)
@@ -417,7 +417,7 @@ class FlowTests(unittest.TestCase):
             for text in ("Всего замечаний по ревью: 2", "new.py:4", "old.py:4", "  fix"):
                 self.assertIn(text, report)
             telegram.reset_mock()
-            handle_callback(db, "token", query, {key: project}, {18}, {-10})
+            handle_callback(db, "token", query, {key: project}, {18}, {-11})
             self.assertEqual([call.args[1] for call in telegram.call_args_list], ["answerCallbackQuery"])
             project.publication = "manual"
             handle_callback(db, "token", {**query, "data": "publish:21"}, {key: project}, {17}, {-10})
@@ -456,7 +456,7 @@ class FlowTests(unittest.TestCase):
                 self.assertTrue(enqueue(db, 21, -10, 17, next(iter(projects)), "7"))
                 self.assertEqual(enqueue(db, 21, -10, 17, next(iter(projects)), "7"), "replay")
                 save(db, 21, "awaiting_publish", saved)
-                handle_callback(db, "token", query, projects, {18}, {-10})
+                handle_callback(db, "token", {**query, "from": {"id": 19}}, projects, {18}, {-10})
                 self.assertEqual(db.execute("SELECT status FROM review_jobs").fetchone(), ("awaiting_publish",))
                 handle_callback(db, "token", query, projects, {17}, {-10})
                 handle_callback(db, "token", query, projects, {17}, {-10})
@@ -531,7 +531,7 @@ class FlowTests(unittest.TestCase):
         project.tracker = None
         self.assertEqual(task_status(project, data), "awaiting_context")
         self.assertEqual(data["context_reason"], "unconfigured")
-        self.assertTrue(permits(project, 17, -10, {17}, {-10, -11}))
+        self.assertTrue(permits(project, 17, -10, {18}, {-10, -11}))
         self.assertFalse(permits(project, 17, -11, {17}, {-10, -11}))
         self.assertFalse(permits(None, 17, -10, {17}, {-10}))
 

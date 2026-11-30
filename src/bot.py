@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from agent_review import AgentReviewer, ReviewExportError
-from dialogue import configure_dialogue, setting
+from dialogue import configure_dialogue, dialogue_admin_ids, setting
 from git_repository import GitError, GitRepositoryCache
 from gitlab import TASK_KEY, GitLab, find_task_keys
 from localization import messages, translate
@@ -357,9 +357,13 @@ def resolve_project(projects, key):
     return legacy[0] if len(legacy) == 1 else None
 
 
-def permits(project, user_id, chat_id, users, chats):
-    return bool(project and user_id in users and
-                (chat_id == user_id or (chat_id in chats and (project.chats is None or chat_id in project.chats))))
+def telegram_access(user_id, chat_id, admins, chats):
+    return user_id is not None and (user_id in admins if chat_id == user_id else chat_id in chats)
+
+
+def permits(project, user_id, chat_id, admins, chats):
+    return bool(project and telegram_access(user_id, chat_id, admins, chats)
+                and (chat_id == user_id or project.chats is None or chat_id in project.chats))
 
 
 def enqueue(db, update_id, chat_id, user_id, project, iid, *, legacy_project=None, user_limit=2147483647,
@@ -924,11 +928,11 @@ REVIEW_QUEUE = {
 }
 
 
-def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stage=False):
+def run_job(db, job, projects, token, admins, chats, dialogue=None, *, first_stage=False):
     job_id, chat, user, key, iid, status, started, raw = job
     project = resolve_project(projects, key)
     snapshot = json.loads(raw) if raw else None
-    if not permits(project, user, chat, users, chats):
+    if not permits(project, user, chat, admins, chats):
         # Resume older context jobs whose schema did not store a Telegram user.
         if not (user is None and project and status in {"pending", "git_pending"}):
             save(db, job_id, "denied", snapshot, translate("queue.access_revoked"), notice=True)
@@ -1028,7 +1032,7 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
                         len(snapshot["review"]["findings"]) - confirmed - duplicates)
 
 
-def work_once(db, projects, token, users, chats, dialogue=None, *, worker_name=None):
+def work_once(db, projects, token, admins, chats, dialogue=None, *, worker_name=None):
     job = db.execute("""SELECT j.update_id, j.chat_id, j.user_id, j.project, j.mr_iid,
             j.status, j.started, r.snapshot
         FROM review_jobs j LEFT JOIN gitlab_results r USING(update_id)
@@ -1045,7 +1049,7 @@ def work_once(db, projects, token, users, chats, dialogue=None, *, worker_name=N
                         worker_name or "combined", job[0], job[3], job[4], job[5])
             started_at = time.monotonic()
             try:
-                run_job(db, (*job[:6], started, job[7]), projects, token, users, chats, dialogue,
+                run_job(db, (*job[:6], started, job[7]), projects, token, admins, chats, dialogue,
                         first_stage=job[6] is None)
             finally:
                 with db:
@@ -1065,7 +1069,7 @@ def work_once(db, projects, token, users, chats, dialogue=None, *, worker_name=N
     return job is not None
 
 
-def queue_entries(db, projects, user, chat, users, chats):
+def queue_entries(db, projects, user, chat, admins, chats):
     rows = db.execute("""SELECT update_id, project, mr_iid, status, started, running, user_id
         FROM review_jobs WHERE chat_id=? AND status IN ('pending','tracker_pending','git_pending')
         ORDER BY update_id""", (chat,))
@@ -1075,7 +1079,7 @@ def queue_entries(db, projects, user, chat, users, chats):
                                                         and isinstance(projects[project].reviewer, AgentReviewer)),
          "elapsed": chartime(started), "mine": owner == user}
         for job, key, iid, status, started, running, owner in rows
-        if permits(resolved := resolve_project(projects, key), user, chat, users, chats)
+        if permits(resolved := resolve_project(projects, key), user, chat, admins, chats)
         for project in (resolved.key,)
     ]
 
@@ -1095,11 +1099,11 @@ USER_QUEUE_LIMIT = translate("queue.user_limit")
 TOTAL_QUEUE_LIMIT = translate("queue.total_limit")
 
 
-def start_dialogue_review(db, update_id, chat, user, target, projects, users, chats, limits,
+def start_dialogue_review(db, update_id, chat, user, target, projects, admins, chats, limits,
                           *, rerun=False, status_only=False):
     number = re.fullmatch(r"!?([1-9][0-9]*)", target)
     if number:
-        allowed = [p for p in projects.values() if permits(p, user, chat, users, chats)]
+        allowed = [p for p in projects.values() if permits(p, user, chat, admins, chats)]
         if len(allowed) != 1:
             return voiced(translate("queue.project_missing"), category="missing"), []
         project, iid = allowed[0], number[1]
@@ -1109,7 +1113,7 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
         if not mr:
             return voiced(translate("queue.target_missing"), category="missing"), []
         project, iid = projects.get(f"{host}/{mr[0]}"), mr[1]
-        if not permits(project, user, chat, users, chats):
+        if not permits(project, user, chat, admins, chats):
             return voiced(translate("queue.project_denied"), category="access"), []
     legacy = project.path if resolve_project(projects, project.path) is project else None
     if db.execute("SELECT 1 FROM review_jobs WHERE update_id=?", (update_id,)).fetchone():
@@ -1166,14 +1170,14 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
     return voiced(translate("queue.already_active", iid=iid), category="duplicate"), []
 
 
-def dialogue_action(db, update_id, chat, user, decision, dialogue, projects, users, chats):
+def dialogue_action(db, update_id, chat, user, decision, dialogue, projects, admins, chats):
     action, target = decision["action"], decision["target"].strip()
     if action == "reply":
         return decision["text"].strip()[:3000] or translate("dialogue.clarify"), []
     if action in {"review", "rerun_review", "review_status"}:
-        return start_dialogue_review(db, update_id, chat, user, target, projects, users, chats, dialogue.limits,
+        return start_dialogue_review(db, update_id, chat, user, target, projects, admins, chats, dialogue.limits,
                                      rerun=action == "rerun_review", status_only=action == "review_status")
-    entries = queue_entries(db, projects, user, chat, users, chats)
+    entries = queue_entries(db, projects, user, chat, admins, chats)
     if action == "status":
         lines = [
             translate("queue.entry", mr=entry["mr"], stage=entry["stage"], elapsed=entry["elapsed"], id=entry["id"])
@@ -1206,15 +1210,15 @@ def dialogue_action(db, update_id, chat, user, decision, dialogue, projects, use
     return prompt, [[{"text": translate("button.confirm"), "callback_data": f"cancel:{update_id}"}]]
 
 
-def confirm_queue_action(db, confirmation, chat, user, dialogue, projects, users, chats):
-    if user not in users or (chat != user and chat not in chats):
+def confirm_queue_action(db, confirmation, chat, user, dialogue, projects, admins, chats):
+    if not telegram_access(user, chat, admins, chats):
         return translate("queue.action_unavailable"), False
     with db:
         row = db.execute("""DELETE FROM queue_confirmations WHERE id=? AND chat=? AND user=?
             AND expires>=? RETURNING targets""", (confirmation, chat, user, time.time())).fetchone()
         if not row:
             return translate("queue.confirmation_expired"), False
-        entries = {entry["id"]: entry for entry in queue_entries(db, projects, user, chat, users, chats)}
+        entries = {entry["id"]: entry for entry in queue_entries(db, projects, user, chat, admins, chats)}
         cancelled = 0
         for job, action in json.loads(row[0]):
             running = action == "stop_current"
@@ -1234,7 +1238,7 @@ def confirm_queue_action(db, confirmation, chat, user, dialogue, projects, users
     return translate("queue.already_changed"), False
 
 
-def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, projects, users, chats, username):
+def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, projects, admins, chats, username):
     now = time.time()
     topic = message.get("message_thread_id") or 0
     links = {"reply_parameters": {"message_id": message["message_id"]}}
@@ -1279,7 +1283,7 @@ def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, p
         else:
             if links_in_message:
                 decision = {**decision, "target": links_in_message[0]}
-            answer, buttons = dialogue_action(db, update_id, chat, user, decision, dialogue, projects, users, chats)
+            answer, buttons = dialogue_action(db, update_id, chat, user, decision, dialogue, projects, admins, chats)
     except HTTPError as exc:
         logger.warning("Dialogue request failed: HTTP %s", exc.code)
         answer, buttons = voiced(translate("error.http", code=exc.code), category=failure_voice(exc)), []
@@ -1305,15 +1309,15 @@ def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, p
         notify(token, chat, answer, **links)
 
 
-def handle_message(db, token, message, update_id, username, projects, users, chats, dialogue=None):
+def handle_message(db, token, message, update_id, username, projects, admins, chats, dialogue=None):
     chat = message["chat"]
     chat_id = chat["id"]
     user_id = message.get("from", {}).get("id")
     text = (message.get("text") or message.get("caption", "")).strip()
-    if user_id not in users:
-        logger.info("Telegram message ignored: user %s is not allowed (chat %s)", user_id, chat_id)
+    if chat["type"] not in {"private", "group", "supergroup"} or user_id is None:
         return
-    if chat["type"] not in {"private", "group", "supergroup"}:
+    if not telegram_access(user_id, chat_id, admins, chats):
+        logger.info("Telegram access denied: user=%s chat=%s", user_id, chat_id)
         return
     link = review_request(text, username)
     if chat["type"] != "private":
@@ -1324,9 +1328,6 @@ def handle_message(db, token, message, update_id, username, projects, users, cha
         replied = reply_to.get("is_bot") and reply_to.get("username", "").lower() == username.lower()
         if not (command or mentioned or replied):
             return
-        if chat_id not in chats:
-            logger.info("Telegram review request ignored: chat %s is not allowed", chat_id)
-            return
         if dialogue is None and (mentioned or replied):
             links = mr_links(text)
             if len(links) > 1:
@@ -1336,14 +1337,14 @@ def handle_message(db, token, message, update_id, username, projects, users, cha
             if links:
                 link = links[0]
     if dialogue:
-        handle_dialogue(db, token, chat_id, user_id, message, update_id, text, dialogue, projects, users, chats, username)
+        handle_dialogue(db, token, chat_id, user_id, message, update_id, text, dialogue, projects, admins, chats, username)
         return
     host = extract_host(link)
     mr = parse_mr(link, host)
     project = projects.get(f"{host}/{mr[0]}") if mr else None
     if not mr:
         reply = voiced(translate("dialogue.send_link"), category="missing")
-    elif not permits(project, user_id, chat_id, users, chats):
+    elif not permits(project, user_id, chat_id, admins, chats):
         reply = voiced(translate("queue.project_denied"), category="access")
     else:
         legacy_project = project.path if resolve_project(projects, project.path) is project else None
@@ -1377,7 +1378,7 @@ def send_review_report(db, token, query, project, job_id, iid, status, snapshot)
     return translate("report.sent"), "report_sent"
 
 
-def handle_callback(db, token, query, projects, users, chats, dialogue=None, *, update_id=None):
+def handle_callback(db, token, query, projects, admins, chats, dialogue=None, *, update_id=None):
     answer = translate("callback.unavailable")
     category = "callback_error"
     clear_context_buttons = None
@@ -1386,7 +1387,7 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None, *, 
     if cancellation and dialogue:
         answer, completed = confirm_queue_action(db, int(cancellation[1]),
                                                  query.get("message", {}).get("chat", {}).get("id"),
-                                                 query["from"]["id"], dialogue, projects, users, chats)
+                                                 query["from"]["id"], dialogue, projects, admins, chats)
         category = "queue_cancelled" if completed else "callback_error"
     elif match:
         action, job_id = match.groups()
@@ -1397,7 +1398,7 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None, *, 
             chat, key, status, raw, owner, iid, running = row
             project = resolve_project(projects, key)
             user = query["from"]["id"]
-            if query.get("message", {}).get("chat", {}).get("id") == chat and permits(project, user, chat, users, chats):
+            if query.get("message", {}).get("chat", {}).get("id") == chat and permits(project, user, chat, admins, chats):
                 snapshot = json.loads(raw or "{}")
                 if action == "report":
                     if status in REVIEW_RESULT_STATUSES and snapshot.get("review"):
@@ -1425,7 +1426,8 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None, *, 
                                 next_status = "git_pending"
                                 snapshot["confirmed_without_task"] = True
                                 snapshot.pop("tracker_error", None)
-                        elif (action == "publish" and status in {"awaiting_publish", "publish_failed"}
+                        elif (action == "publish" and (user == owner or user in admins)
+                              and status in {"awaiting_publish", "publish_failed"}
                               and project.publication == "manual" and project.gitlab.write_token):
                             next_status = "publish_pending"
                         if action in {"code", "context_cancel"} and user == owner:
@@ -1487,7 +1489,7 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None, *, 
             logger.warning("Telegram review context buttons update failed")
 
 
-def poll_once(db_path, token, projects, users, chats, offset, username, dialogue=None):
+def poll_once(db_path, token, projects, admins, chats, offset, username, dialogue=None):
     if username is None:
         username = telegram(token, "getMe")["username"].lower()
     updates = telegram(token, "getUpdates", offset=offset, timeout=30,
@@ -1497,20 +1499,20 @@ def poll_once(db_path, token, projects, users, chats, offset, username, dialogue
     with closing(open_queue(db_path)) as db:
         for update in updates:
             if "message" in update:
-                handle_message(db, token, update["message"], update["update_id"], username, projects, users, chats, dialogue)
+                handle_message(db, token, update["message"], update["update_id"], username, projects, admins, chats, dialogue)
             elif "callback_query" in update:
-                handle_callback(db, token, update["callback_query"], projects, users, chats, dialogue,
+                handle_callback(db, token, update["callback_query"], projects, admins, chats, dialogue,
                                 update_id=update["update_id"])
             offset = update["update_id"] + 1
     return offset, username
 
 
-async def poll(db_path, token, projects, users, chats, dialogue=None):
+async def poll(db_path, token, projects, admins, chats, dialogue=None):
     offset, username = 0, None
     heartbeat_at = float("-inf")
     while True:
         try:
-            offset, username = await asyncio.to_thread(poll_once, db_path, token, projects, users, chats, offset, username, dialogue)
+            offset, username = await asyncio.to_thread(poll_once, db_path, token, projects, admins, chats, offset, username, dialogue)
         except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error) as exc:
             logger.warning("Telegram poll: %s", error_message(exc))
             await asyncio.sleep(5)
@@ -1521,19 +1523,19 @@ async def poll(db_path, token, projects, users, chats, dialogue=None):
                 heartbeat_at = now + 60
 
 
-def open_work_once(db_path, projects, token, users, chats, dialogue, worker_name):
+def open_work_once(db_path, projects, token, admins, chats, dialogue, worker_name):
     with closing(open_queue(db_path)) as db:
-        return work_once(db, projects, token, users, chats, dialogue, worker_name=worker_name)
+        return work_once(db, projects, token, admins, chats, dialogue, worker_name=worker_name)
 
 
-async def worker(db_path, projects, token, users, chats, dialogue, worker_name):
+async def worker(db_path, projects, token, admins, chats, dialogue, worker_name):
     logger.info("Queue worker started: worker=%s idle_poll_seconds=2 heartbeat_seconds=%s",
                 worker_name, HEARTBEAT_SECONDS)
     heartbeat_at = float("-inf")
     while True:
         started = time.monotonic()
         cycle = asyncio.create_task(asyncio.to_thread(
-            open_work_once, db_path, projects, token, users, chats, dialogue, worker_name
+            open_work_once, db_path, projects, token, admins, chats, dialogue, worker_name
         ))
         try:
             while not cycle.done():
@@ -1570,10 +1572,10 @@ async def main():
         with Path(config_path).open("rb") as stream:
             config = tomllib.load(stream)
     telegram_config = config["telegram"] if config else {}
-    users = set(telegram_config["user_ids"]) if config else ids("TELEGRAM_USER_IDS")
+    admins = dialogue_admin_ids(config)
     chats = set(telegram_config.get("chat_ids", [])) if config else ids("TELEGRAM_CHAT_IDS")
-    if not users:
-        raise SystemExit(translate("error.telegram_users_required"))
+    if not (admins or chats):
+        raise SystemExit(translate("error.telegram_access_required"))
     token = secret(telegram_config.get("token_file") or os.environ["TELEGRAM_TOKEN_FILE"])
     db_path = os.environ["DB_PATH"]
     projects = configure_projects(Path(db_path).parent / "git", config)
@@ -1582,12 +1584,12 @@ async def main():
     dialogue = configure_dialogue(config)
     with closing(open_queue(db_path)) as db, db:
         recovered = db.execute("UPDATE review_jobs SET running=0 WHERE running=1").rowcount
-    logger.info("Bot started: config=%s projects=%d allowed_users=%d allowed_chats=%d recovered_jobs=%d dialogue=%s",
-                "toml" if config else "env", len(projects), len(users), len(chats), recovered, dialogue is not None)
+    logger.info("Bot started: config=%s projects=%d admins=%d allowed_chats=%d recovered_jobs=%d dialogue=%s",
+                "toml" if config else "env", len(projects), len(admins), len(chats), recovered, dialogue is not None)
     async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(poll(db_path, token, projects, users, chats, dialogue))
-        tasks.create_task(worker(db_path, projects, token, users, chats, dialogue, "review"))
-        tasks.create_task(worker(db_path, projects, token, users, chats, dialogue, "publication"))
+        tasks.create_task(poll(db_path, token, projects, admins, chats, dialogue))
+        tasks.create_task(worker(db_path, projects, token, admins, chats, dialogue, "review"))
+        tasks.create_task(worker(db_path, projects, token, admins, chats, dialogue, "publication"))
 
 
 if __name__ == "__main__":

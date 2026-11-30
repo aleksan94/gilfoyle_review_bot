@@ -1,6 +1,5 @@
 [telegram]
 token_file = "/run/secrets/telegram-token"
-user_ids = [123456789]
 chat_ids = [-1001234567890]
 
 [gitlab.company]

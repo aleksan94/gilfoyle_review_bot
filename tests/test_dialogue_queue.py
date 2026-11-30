@@ -14,7 +14,7 @@ class DialogueQueueTest(unittest.TestCase):
                                        tracker_host="tracker.yandex.ru", publication="disabled")
         self.projects = {self.key: self.project}
         self.dialogue = SimpleNamespace(admins={2}, limits={"confirmation_seconds": 120})
-        self.users = {1, 2, 3}
+        self.users = {2}
         self.chats = {-10}
 
     def request(self, user, action, target=""):
@@ -28,6 +28,23 @@ class DialogueQueueTest(unittest.TestCase):
 
     def state(self, job):
         return self.db.execute("SELECT status FROM review_jobs WHERE update_id=?", (job,)).fetchone()[0]
+
+    def test_message_access_for_group_member_and_admin(self):
+        with patch.object(bot, "handle_dialogue") as handle:
+            for user, chat, kind, allowed in (
+                (1, -10, "group", True),
+                (1, -11, "supergroup", False),
+                (2, -11, "supergroup", False),
+                (1, 1, "private", False),
+                (2, 2, "private", True),
+            ):
+                with self.subTest(user=user, chat=chat):
+                    handle.reset_mock()
+                    message = {"chat": {"id": chat, "type": kind}, "from": {"id": user},
+                               "text": "@review_bot Привет"}
+                    bot.handle_message(self.db, "token", message, 1, "review_bot", self.projects,
+                                       self.users, self.chats, self.dialogue)
+                    self.assertEqual(handle.called, allowed)
 
     def test_clear_only_confirmed_waiting_jobs(self):
         bot.enqueue(self.db, 1, -10, 1, self.key, "7")
