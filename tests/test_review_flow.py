@@ -1,6 +1,8 @@
+import json
 import tempfile
 import unittest
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,7 +14,7 @@ from bot import (
     review_buttons, review_markdown, review_provenance, review_summary, save, task_status, work_once,
 )
 from gitlab import GitLab, find_task_keys
-from review import ReviewError
+from review import ReviewError, ReviewFiles, Reviewer
 from tracker import Tracker, TrackerIssueNotFound
 
 
@@ -327,6 +329,25 @@ class FlowTests(unittest.TestCase):
             reviewer.find_duplicate.assert_not_called()
             self.assertEqual(gitlab.posts, 3)
 
+    @patch("bot.telegram", return_value={"message_id": 42})
+    def test_failed_review_notice_allows_owner_to_enqueue_fresh_review(self, telegram):
+        key = "gitlab.example.com/group/project"
+        project = SimpleNamespace(key=key, gitlab=FakeGitLab(), path="group/project", chats={-10})
+        query = {"id": "example", "data": "retry_review:21", "from": {"id": 17},
+                 "message": {"chat": {"id": -10}}}
+        with closing(open_queue(":memory:")) as db:
+            enqueue(db, 21, -10, 17, key, "7")
+            save(db, 21, "review_export_failed", snapshot(), "Истекло время ожидания.", notice=True)
+            work_once(db, {key: project}, "token", {17, 18}, {-10})
+            buttons = telegram.call_args.kwargs["reply_markup"]["inline_keyboard"]
+            self.assertEqual(buttons[0][0]["callback_data"], "retry_review:21")
+            for update_id, user in ((22, 18), (23, 17), (24, 17)):
+                handle_callback(db, "token", {**query, "from": {"id": user}}, {key: project}, {17, 18}, {-10},
+                                update_id=update_id)
+            self.assertEqual(db.execute("SELECT update_id, status FROM review_jobs ORDER BY update_id").fetchall(),
+                             [(21, "review_export_failed"), (23, "pending")])
+            self.assertIsNone(db.execute("SELECT snapshot FROM gitlab_results WHERE update_id=23").fetchone())
+
     @patch("bot.telegram", return_value=True)
     def test_report_download_and_publication_modes(self, telegram):
         key = "gitlab.example.com/group/project"
@@ -461,6 +482,35 @@ class ReviewRoutingTest(unittest.TestCase):
     def models(self):
         return [call.args[3] for call in self.once.call_args_list]
 
+    def test_checkout_evidence_can_resolve_requirement_despite_partial_diff(self):
+        self.reviewer.deep_model = None
+        self.saved["task_context"] = {"description": "Создать черновик. Запретить запуск."}
+        result = checked(self.saved, failed=1)
+        result.update(usage={}, requests=1)
+        result["requirements"] = [
+            {"criterion": criterion, "status": "unverified", "evidence": "Нужен контроллер"}
+            for criterion in ("Создать черновик.", "Запретить запуск.")
+        ]
+
+        def read(_reviewer, _checkout, _context, _prompt, *, evidence, **_kwargs):
+            evidence.append({
+                "request": {"name": "read_file"},
+                "result": {"path": "controller.py", "lines": [[4, "status = DRAFT"]]},
+            })
+            return json.dumps({"regressions": [], "requirements": [
+                {"criterion": "Создать черновик.", "status": "met", "evidence": "Статус DRAFT",
+                 "references": [["controller.py", 4]]},
+                {"criterion": "Запретить запуск.", "status": "met", "evidence": "Запуск недоступен",
+                 "references": [["controller.py", 5]]},
+            ]})
+
+        self.once.return_value = result
+        with patch("review.Reviewer.review_with_files", autospec=True, side_effect=read):
+            actual = self.review(checkout=Path("/checkout"))
+        self.assertTrue(actual["coverage"]["partial"])
+        self.assertEqual([row["status"] for row in actual["requirements"]], ["met", "unverified"])
+        self.assertIn("controller.py:4", actual["requirements"][0]["evidence"])
+
     def test_uses_screening_result_for_simple_mr(self):
         self.once.return_value = self.result("simple")
         result = self.review()
@@ -475,40 +525,114 @@ class ReviewRoutingTest(unittest.TestCase):
         self.assertEqual(result["route"]["reason"], "sensitive_path")
         self.assertEqual(result["route"]["passes"][0]["stage"], "deep")
 
-    def test_escalates_complexity_partial_coverage_and_failed_screening(self):
-        for first, reason in [
-            (self.result("business_logic"), "business_logic"),
-            (self.result("simple", partial=True), "partial"),
-            (ReviewExportError("timeout"), "screening_failed"),
-        ]:
-            with self.subTest(reason=reason):
-                self.once.reset_mock()
-                deep = self.result()
-                self.once.side_effect = [first, deep]
-                result = self.review()
-                self.assertIs(result, deep)
-                self.assertEqual(self.models(), ["flash", "glm"])
-                self.assertEqual(result["route"]["reason"], reason)
-                self.assertEqual(result["route"]["passes"][0].get("failed", False),
-                                 reason == "screening_failed")
-                self.assertEqual(result["route"]["reason"], reason)
-
-    def test_does_not_start_deep_review_after_cancellation(self):
-        self.once.return_value = self.result("cross_module")
-        with self.assertRaises(ReviewError):
-            self.review(cancelled=Mock(side_effect=[False, True]))
+    def test_partial_result_does_not_resend_diff_to_deep_model(self):
+        self.once.return_value = self.result(partial=True)
+        result = self.review()
+        self.assertTrue(result["coverage"]["partial"])
         self.assertEqual(self.models(), ["flash"])
 
-    def test_report_displays_both_models_and_escalation_reason(self):
-        first = self.result("business_logic")
-        deep = checked(self.saved)
-        deep.update(usage={}, requests=1)
-        self.once.side_effect = [first, deep]
-        self.saved["review"] = self.review()
+    def test_failed_screening_does_not_start_deep_review(self):
+        self.once.side_effect = ReviewExportError("timeout")
+        with self.assertRaises(ReviewExportError):
+            self.review()
+        self.assertEqual(self.models(), ["flash"])
+
+    def test_does_not_start_review_after_cancellation(self):
+        self.once.return_value = self.result("cross_module")
+        with self.assertRaises(ReviewError):
+            self.review(cancelled=lambda: True)
+        self.assertEqual(self.models(), [])
+
+    def test_complete_single_chunk_does_not_call_summary_model(self):
+        self.saved["task_context"] = {"description": "Создать черновик."}
+        result = checked(self.saved)
+        result["coverage"]["total_chunks"] = 1
+        result.update(usage={}, requests=1, requirements=[
+            {"criterion": "Создать черновик.", "status": "met", "evidence": "new.py:4"},
+        ])
+        self.once.return_value = result
+        with patch("review.Reviewer.review_with_files") as summarize:
+            self.saved["review"] = self.review(checkout=Path("/checkout"))
+        summarize.assert_not_called()
+        self.assertEqual(self.models(), ["flash"])
+
+    def test_requirements_read_beyond_sixteen_and_keep_grounded_checkpoint_on_final_failure(self):
+        self.reviewer.deep_model = None
+        self.saved["task_context"] = {"description": "Создать черновик. Запретить запуск."}
+        result = checked(self.saved, failed=1)
+        result.update(usage={}, requests=2, requirements=[
+            {"criterion": criterion, "status": "unverified", "evidence": "Нужен контроллер"}
+            for criterion in ("Создать черновик.", "Запретить запуск.")
+        ])
+        self.once.return_value = result
+
+        def tool(index, name, arguments):
+            return {"id": str(index), "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+        reads = [tool(line, "read_file", {"path": "controller.py", "start_line": line, "end_line": line})
+                 for line in range(1, 21)]
+        saved = tool(21, "save_review_progress", {"regressions": [], "requirements": [
+            {"criterion": "Создать черновик.", "status": "met", "evidence": "Статус DRAFT",
+             "references": [["controller.py", 20]]},
+            {"criterion": "Запретить запуск.", "status": "unmet", "evidence": "Ветка запуска",
+             "references": [["controller.py", 21]]},
+        ]})
+        repeated = tool(22, "read_file", {"end_line": 20, "start_line": 20, "path": "controller.py"})
+        responses = [
+            {"finish_reason": "tool_calls", "message": {"tool_calls": reads}},
+            {"finish_reason": "tool_calls", "message": {"tool_calls": [saved, repeated]}},
+            {"finish_reason": "length", "message": {}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp)
+            (checkout / "controller.py").write_text("draft\n" * 20)
+            with (patch("review.Reviewer.complete", side_effect=responses) as complete,
+                  patch.object(ReviewFiles, "run", autospec=True, side_effect=ReviewFiles.run) as read):
+                actual = self.review(checkout=checkout)
+
+        self.assertEqual(read.call_count, 20)
+        first, second, final = complete.call_args_list
+        self.assertEqual(first.kwargs["deadline"], second.kwargs["deadline"])
+        self.assertGreater(final.kwargs["deadline"], second.kwargs["deadline"])
+        self.assertFalse(final.args[1])
+        self.assertEqual([row["status"] for row in actual["requirements"]], ["met", "unverified"])
+        self.assertIn("controller.py:20", actual["requirements"][0]["evidence"])
+        self.assertEqual(actual["requirements_review"], {"failed": True, "verified": 1})
+
+    def test_requirements_requests_use_time_left_in_their_stage(self):
+        reviewer = Reviewer("https://example.test/chat", "glm", "token")
+        opener = Mock()
+        opener.open.side_effect = lambda *args, **kwargs: BytesIO(b'{"choices":[{}]}')
+        reviewer.opener = opener
+        with patch("review.monotonic", return_value=100):
+            reviewer.complete([], True, "session", 12000, operation="requirements_review", deadline=350)
+            reviewer.complete([], False, "session", 12000, operation="requirements_review", deadline=500)
+            with self.assertRaises(ReviewError):
+                reviewer.complete([], False, "session", 12000, operation="requirements_review", deadline=100)
+            reviewer.complete([], False, "session", 12000)
+        self.assertEqual([call.kwargs["timeout"] for call in opener.open.call_args_list], [250, 400, 180])
+
+    def test_multi_chunk_summary_uses_existing_evidence_without_sending_diff(self):
+        self.saved["task_context"] = {"key": "CRM-7", "summary": "Кампания", "description": "Создать черновик."}
+        result = checked(self.saved)
+        result.update(usage={}, requests=2, requirements=[
+            {"criterion": "Создать черновик.", "status": "unverified", "evidence": "new.py:4"},
+        ])
+        self.once.return_value = result
+        summary = {
+            "requirements": [{"criterion": "Создать черновик.", "status": "met", "evidence": "Сохраняет черновик",
+                              "references": [["new.py", 4]]}],
+            "regressions": [{"scenario": "Редактирование кампании", "status": "checked", "evidence": "Контракт сохранён",
+                             "references": [["new.py", 4]]}],
+        }
+        with patch("review.Reviewer.review_with_files", return_value=json.dumps(summary)) as summarize:
+            self.saved["review"] = self.review(checkout=Path("/checkout"))
+        summarize.assert_called_once()
+        self.assertNotIn("diff", summarize.call_args.args[1])
+        self.assertEqual(self.saved["review"]["requirements"][0]["status"], "met")
         report = review_markdown(self.saved, "analysis_only", (0, 0), "https://example.com/mr/7", 7, "tracker.test")
-        self.assertIn("Первичное ревью · flash", report)
-        self.assertIn("Углублённое ревью · glm", report)
-        self.assertIn("сложная бизнес-логика", report)
+        self.assertIn("Редактирование кампании | ✅ Проверено по коду", report)
 
     def test_reconciles_first_pass_findings_and_keeps_new_findings(self):
         deep = checked(self.saved)

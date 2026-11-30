@@ -1,14 +1,18 @@
 """Entry point for the isolated PR-Agent 0.50.0 CLI process."""
+import asyncio
 import itertools
 import json
 import os
+import re
 import sys
 from copy import copy
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 
 from pr_agent.algo import pr_processing
-from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
+from pr_agent.algo.ai_handlers import litellm_ai_handler
 from pr_agent.algo.types import EDIT_TYPE
 from pr_agent.algo.run_details import get_run_details
 from pr_agent.cli import run
@@ -27,26 +31,21 @@ def apply_prompt_replacements(template, replacements):
 def main():
     snapshot_path, metadata_path, progress_path, *args = sys.argv[1:]
     snapshot = json.loads(Path(snapshot_path).read_text())
+    checkpoints = Path(snapshot_path).parent / "chunks"
     prepare_review = PRReviewer._prepare_pr_review
+    review_chunk = PRReviewer._review_chunk
+    concurrency = asyncio.Semaphore(3)
     render_patch = pr_processing.decouple_and_convert_to_hunks_with_lines_numbers
-    chat_completion = LiteLLMAIHandler.chat_completion
+    chat_completion = litellm_ai_handler.LiteLLMAIHandler.chat_completion
     requests = itertools.count(1)
     settings = get_settings()
+    if settings.config.get("num_retries") == 0:
+        litellm_ai_handler.MODEL_RETRIES = 1
     # The runner starts with python -P to keep the bot's gitlab.py off sys.path.
     prompts = Path(__file__).resolve().parents[1] / "prompts"
     replacements_path = prompts / "agent-template-replacements.json"
     with replacements_path.open(encoding="utf-8") as stream:
         replacements = json.load(stream)
-    screening = os.environ.get("REVIEW_BOT_SCREENING") == "1"
-    if screening:
-        replacements.extend(json.loads((prompts / "agent-screening-replacements.json").read_text(encoding="utf-8")))
-    candidate_path = os.environ.get("REVIEW_BOT_SCREENING_FINDINGS")
-    if candidate_path:
-        candidates = Path(candidate_path).read_text(encoding="utf-8")
-        instructions = settings.pr_reviewer.extra_instructions
-        reconciliation = (prompts / "agent-reconciliation.txt").read_text(encoding="utf-8")
-        settings.set("PR_REVIEWER.EXTRA_INSTRUCTIONS", instructions + "\n\n" + reconciliation + candidates)
-        replacements.extend(json.loads((prompts / "agent-reconciliation-replacements.json").read_text(encoding="utf-8")))
     for part in ("system", "user"):
         template = settings.pr_review_prompt[part]
         settings.set(f"PR_REVIEW_PROMPT.{part.upper()}", apply_prompt_replacements(template, replacements))
@@ -78,6 +77,42 @@ def main():
             "changes_count": str(len(snapshot["diffs"])),
         }
 
+    def feature(path):
+        stem = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", Path(path).stem)
+        words = re.findall(r"[a-z]+", stem.lower())
+        words = [word.removesuffix("s") for word in words if word not in {"app", "test", "controller"}]
+        return tuple(words[:2])
+
+    original_packer = pr_processing._get_pr_multi_diffs_from_prepared
+
+    def pack_related_files(prepared_diff, *args, **kwargs):
+        if prepared_diff.file_dict:
+            ordered = sorted(prepared_diff.file_dict, key=feature)
+            prepared_diff = replace(prepared_diff, file_dict={name: prepared_diff.file_dict[name] for name in ordered})
+        return original_packer(prepared_diff, *args, **kwargs)
+
+    async def bounded_review_chunk(reviewer, model, prompt):
+        key = sha256((model + "\0" + prompt).encode()).hexdigest()
+        path = checkpoints / key
+        if path.is_file():
+            progress(f"chunk={key[:12]} status=reused")
+            reporter = getattr(reviewer, "_chunk_progress", None)
+            if reporter is not None:
+                await reporter.record_settled()
+            return path.read_text(encoding="utf-8")
+        async with concurrency:
+            prediction = await review_chunk(reviewer, model, prompt)
+        try:
+            data = reviewer._load_valid_review_yaml(prediction)
+            if reviewer._validate_review_schema(data):
+                temporary = path.with_suffix(".tmp")
+                temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                temporary.replace(path)
+                progress(f"chunk={key[:12]} status=checkpointed")
+        except (ValueError, TypeError):
+            pass
+        return prediction
+
     def prepare_with_coverage(reviewer):
         result = prepare_review(reviewer)
         details = get_run_details()
@@ -100,8 +135,7 @@ def main():
             ],
             "successful_requests": details.num_ai_calls if details else None,
             "requirement_batches": [chunk.get("requirements") for chunk in chunk_reviews],
-            "finding_decision_batches": [chunk.get("screening_findings") for chunk in chunk_reviews] if candidate_path else [],
-            "screening_batches": [chunk.get("screening_reason") for chunk in chunk_reviews] if screening else [],
+            "regression_batches": [chunk.get("regressions") for chunk in chunk_reviews],
         }))
         return result
 
@@ -118,8 +152,10 @@ def main():
     GitLabProvider._get_merge_request_changes = saved_changes
     pr_processing.handle_patch_deletions = preserve_deletions
     pr_processing.decouple_and_convert_to_hunks_with_lines_numbers = render_with_deletions
+    pr_processing._get_pr_multi_diffs_from_prepared = pack_related_files
     PRReviewer._prepare_pr_review = prepare_with_coverage
-    LiteLLMAIHandler.chat_completion = log_completion
+    PRReviewer._review_chunk = bounded_review_chunk
+    litellm_ai_handler.LiteLLMAIHandler.chat_completion = log_completion
     return run(args)
 
 

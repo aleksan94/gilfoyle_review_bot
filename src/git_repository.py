@@ -86,6 +86,50 @@ class GitRepositoryCache:
             "--no-relative", "--full-index", base, head, "--", strip=False,
         )
 
+    def recover_snapshot(self, checkout, snapshot):
+        refs = snapshot["diff_refs"]
+        base, head = refs["base_sha"], refs["head_sha"]
+        files = {(file["old_path"], file["new_path"]): dict(file) for file in snapshot["diffs"]}
+        inventory = iter(self.git(
+            "-C", checkout, "diff", "--name-status", "-z", "--find-renames", base, head, "--",
+            strip=False,
+        ).removesuffix("\0").split("\0"))
+        recovered = 0
+        expected = set()
+        for status in inventory:
+            if not status:
+                break
+            old = next(inventory)
+            new = next(inventory) if status.startswith("R") else old
+            key = old, new
+            expected.add(key)
+            if key not in files:
+                # Preserve the GitLab path pairing when the two rename detectors differ.
+                if any(new == given_new or old == given_old for given_old, given_new in files):
+                    continue
+                files[key] = dict(old_path=old, new_path=new, new_file=status == "A",
+                                  deleted_file=status == "D", renamed_file=old != new)
+            file = files[key]
+            if file.get("diff") and not (file.get("collapsed") or file.get("too_large")):
+                continue
+            patch = self.git(
+                "-C", checkout, "diff", "--no-ext-diff", "--no-textconv",
+                "--no-color", "--find-renames", base, head, "--",
+                *(f":(literal){path}" for path in dict.fromkeys((old, new))),
+                strip=False,
+            )
+            header, separator, hunks = patch.partition("\n@@ ")
+            if separator and header.count("\ndiff --git ") == 0 and "\ndiff --git " not in hunks:
+                file.update(diff="@@ " + hunks, collapsed=False, too_large=False)
+                recovered += 1
+        for file in files.values():
+            file.setdefault("diff", "")
+        snapshot["diffs"] = list(files.values())
+        snapshot["incomplete"] = expected != set(files) or any(
+            not file["diff"] or file.get("collapsed") or file.get("too_large") for file in files.values()
+        )
+        snapshot["git_recovered_files"] = recovered
+
     def has_commit(self, repository, sha):
         try:
             return self.git("-C", repository, "cat-file", "-t", sha) == "commit"

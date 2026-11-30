@@ -1,0 +1,16 @@
+{
+  "type": "function",
+  "function": {
+    "name": "save_review_progress",
+    "description": "Save newly verified requirements and regression assessments using the final response schema.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "requirements": {"type": "array", "items": {"type": "object"}},
+        "regressions": {"type": "array", "items": {"type": "object"}}
+      },
+      "required": ["requirements", "regressions"],
+      "additionalProperties": false
+    }
+  }
+}

@@ -3,6 +3,7 @@ import logging
 import os
 import re
 from pathlib import Path
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
@@ -21,6 +22,7 @@ INITIAL_OUTPUT_TOKENS = 4000
 RETRY_OUTPUT_TOKENS = 12000
 MODEL_TIMEOUT = 90
 FINAL_MODEL_TIMEOUT = 180
+MAX_EVIDENCE_BYTES = 80_000
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,7 @@ class ReviewError(RuntimeError):
 
 
 TOOLS = json.loads(load_prompt("python-review-tools", PROMPTS_DIR / "python-review-tools.json"))
+CHECKPOINT_TOOL = json.loads(load_prompt("requirements-checkpoint", PROMPTS_DIR / "requirements-checkpoint.json"))
 
 DSML = "｜DSML｜"
 DSML_CALLS = re.compile(r"<｜DSML｜ calls>(.*?)</｜DSML｜ calls>", re.S)
@@ -70,8 +73,9 @@ def dsml_tool_calls(content):
 
 
 class ReviewFiles:
-    def __init__(self, checkout):
+    def __init__(self, checkout, *, check_time=lambda: None):
         self.root = checkout.resolve()
+        self.check_time = check_time
 
     def path(self, name):
         path = Path(name)
@@ -119,9 +123,11 @@ class ReviewFiles:
         matches = []
         skipped = 0
         for current, dirs, names in os.walk(base):
+            self.check_time()
             folder = Path(current)
             dirs[:] = sorted(name for name in dirs if name != ".git" and not (folder / name).is_symlink())
             for name in sorted(names):
+                self.check_time()
                 path = folder / name
                 if name == ".git" or path.is_symlink():
                     continue
@@ -154,10 +160,11 @@ class Reviewer:
         self.token = token
         self.opener = build_opener(NoRedirect())
 
-    def complete(self, messages, allow_tools, session_id, output_tokens, *, operation="python_review"):
+    def complete(self, messages, allow_tools, session_id, output_tokens, *, operation="python_review", deadline=None):
         payload = {"model": self.model, "messages": messages, "max_completion_tokens": output_tokens}
+        focused = operation == "requirements_review"
         if allow_tools:
-            payload.update(tools=TOOLS, parallel_tool_calls=False)
+            payload.update(tools=[*TOOLS, CHECKPOINT_TOOL] if focused else TOOLS, parallel_tool_calls=focused)
         headers = {
             "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
@@ -171,10 +178,17 @@ class Reviewer:
             headers=headers,
         )
         timeout = MODEL_TIMEOUT if allow_tools else FINAL_MODEL_TIMEOUT
+        if deadline is not None:
+            remaining = deadline - monotonic()
+            timeout = remaining if focused else min(timeout, remaining)
+            if timeout <= 0:
+                raise ReviewError(translate("error.model_timeout"))
         try:
             with model_request(operation, self.model, timeout):
                 with self.opener.open(request, timeout=timeout) as response:
                     choice = json.load(response)["choices"][0]
+                    if focused and deadline is not None and monotonic() >= deadline:
+                        raise TimeoutError
             return choice
         except HTTPError as exc:
             raise ReviewError(translate("error.model_http", code=exc.code)) from None
@@ -215,10 +229,17 @@ class Reviewer:
             "iid", "title", "description", "task_key", "task_context", "diff_refs",
         )}
         context.update(project=project, diff=diff)
+        return self.review_with_files(checkout, context, "python-review")
+
+    def review_with_files(self, checkout, context, prompt, *, cancelled=lambda: False, deadline=None,
+                          evidence=None, checkpoints=None):
+        if prompt == "requirements-review":
+            return self.review_requirements(checkout, context, cancelled, deadline, evidence, checkpoints)
+        context = dict(context)
         content = json.dumps(context, ensure_ascii=False)
         if len(content.encode()) > MAX_CONTEXT_BYTES:
             raise ReviewError(translate("error.context_too_large"))
-        instructions = load_prompt("python-review")
+        instructions = load_prompt(prompt)
         messages = [
             {"role": "system", "content": instructions},
             {"role": "user", "content": content},
@@ -226,11 +247,14 @@ class Reviewer:
         files = ReviewFiles(checkout)
         session_id = str(uuid4())
         calls_used = 0
-        evidence = []
+        if evidence is None:
+            evidence = []
         final_messages = None
         output_tokens = INITIAL_OUTPUT_TOKENS
         try:
             while True:
+                if cancelled():
+                    raise ReviewError(translate("error.cancelled"))
                 allow_tools = calls_used < MAX_TOOL_CALLS
                 if not allow_tools and final_messages is None:
                     logger.info("Review reached the file request limit; requesting final text")
@@ -243,6 +267,7 @@ class Reviewer:
                     ]
                 choice = self.complete(
                     messages if allow_tools else final_messages, allow_tools, session_id, output_tokens,
+                    deadline=deadline,
                 )
                 answer = choice["message"]
                 reason = choice["finish_reason"]
@@ -283,6 +308,8 @@ class Reviewer:
                 messages.append(assistant)
                 for call in calls:
                     if calls_used < MAX_TOOL_CALLS:
+                        if cancelled():
+                            raise ReviewError(translate("error.cancelled"))
                         logger.info("Review reading repository evidence: tool_call=%d", calls_used + 1)
                         output = json.dumps(files.run(call["function"]), ensure_ascii=False)
                         if len(output.encode()) > 24_000:
@@ -294,3 +321,152 @@ class Reviewer:
                     calls_used += 1
         except (KeyError, TypeError, AttributeError):
             raise ReviewError(translate("error.model_response")) from None
+
+    def review_requirements(self, checkout, context, cancelled, deadline, evidence, checkpoints):
+        instructions = load_prompt("requirements-review")
+        final_instructions = load_prompt("requirements-review-final")
+        session_id = uuid4().hex
+        content = json.dumps(context, ensure_ascii=False)
+        # Leave the last third of the stage budget available for the final response.
+        started = monotonic()
+        read_deadline = started + (deadline - started) * 2 / 3
+        final_context = {**context, "repository_evidence": evidence, "saved_progress": checkpoints}
+        final_messages = [
+            {"role": "system", "content": f"{instructions}\n\n{final_instructions}"},
+            {"role": "user", "content": json.dumps(final_context, ensure_ascii=False)},
+        ]
+        base_size = len(json.dumps(final_messages, ensure_ascii=False).encode())
+        # The context is encoded twice in the wire payload (first as message text).
+        evidence_budget = min(MAX_EVIDENCE_BYTES, MAX_CONTEXT_BYTES - base_size)
+        evidence_bytes = 0
+        if evidence_budget <= 0:
+            raise ReviewError(translate("error.context_too_large"))
+
+        def check_read_time():
+            if cancelled():
+                raise ReviewError(translate("error.cancelled"))
+            if monotonic() >= read_deadline:
+                raise ReviewError(translate("error.model_timeout"))
+
+        files = ReviewFiles(checkout, check_time=check_read_time)
+        messages = [{"role": "system", "content": instructions}, {"role": "user", "content": content}]
+        cache = {}
+        stalled_round = False
+        stop = "time"
+        while monotonic() < read_deadline:
+            if cancelled():
+                raise ReviewError(translate("error.cancelled"))
+            try:
+                choice = self.complete(messages, True, session_id, RETRY_OUTPUT_TOKENS,
+                                       operation="requirements_review", deadline=read_deadline)
+                answer, calls = self.requirements_response(choice)
+            except ReviewError as exc:
+                logger.warning("Requirements evidence request stopped: %s", exc)
+                stop = "response_error"
+                break
+            if not calls:
+                return answer["content"]
+
+            assistant = {"role": "assistant", "content": answer.get("content"), "tool_calls": calls}
+            if isinstance(answer.get("reasoning_content"), str):
+                assistant["reasoning_content"] = answer["reasoning_content"]
+            messages.append(assistant)
+            progress = False
+            new_request = False
+            for call in calls:
+                if cancelled():
+                    raise ReviewError(translate("error.cancelled"))
+                if monotonic() >= read_deadline:
+                    break
+                function = call["function"]
+                try:
+                    arguments = json.loads(function["arguments"])
+                except (ValueError, TypeError):
+                    arguments = None
+                key = (function["name"], json.dumps(arguments, sort_keys=True, ensure_ascii=False))
+                if key not in cache:
+                    if function["name"] == "save_review_progress":
+                        result = {"error": translate("error.model_response")}
+                        if isinstance(arguments, dict) and all(
+                            isinstance(arguments.get(field), list) for field in ("requirements", "regressions")
+                        ):
+                            result = {"saved": True}
+                    else:
+                        new_request = True
+                        try:
+                            result = files.run(function)
+                        except ReviewError:
+                            break
+                    entry = {"request": {"name": function["name"], "arguments": arguments}, "result": result}
+                    serialized = json.dumps(entry, ensure_ascii=False)
+                    size = len(json.dumps(serialized, ensure_ascii=False).encode())
+                    if size > 24_000 or evidence_bytes + size > evidence_budget:
+                        result = {"error": translate("error.tool_result_limit")}
+                    elif "error" not in result:
+                        evidence_bytes += size
+                        if function["name"] == "save_review_progress":
+                            checkpoints.append(arguments)
+                        else:
+                            evidence.append(entry)
+                            progress = True
+                    cache[key] = result
+                messages.append({"role": "tool", "tool_call_id": call["id"],
+                                 "content": json.dumps(cache[key], ensure_ascii=False)})
+
+            logger.info("Requirements evidence: unique_calls=%s results=%s checkpoints=%s bytes=%s",
+                        len(cache), len(evidence), len(checkpoints), evidence_bytes)
+            if monotonic() >= read_deadline:
+                break
+            if len(json.dumps(messages, ensure_ascii=False).encode()) >= MAX_CONTEXT_BYTES:
+                stop = "context"
+                break
+            if not progress and (stalled_round or not new_request):
+                stop = "no_new_evidence"
+                break
+            stalled_round = not progress
+
+        if cancelled():
+            raise ReviewError(translate("error.cancelled"))
+        logger.info("Requirements final response requested: reason=%s remaining=%.1fs", stop, deadline - monotonic())
+        final_messages[1]["content"] = json.dumps(final_context, ensure_ascii=False)
+        choice = self.complete(final_messages, False, session_id, RETRY_OUTPUT_TOKENS,
+                               operation="requirements_review", deadline=deadline)
+        answer, _ = self.requirements_response(choice, allow_tools=False)
+        return answer["content"]
+
+    @staticmethod
+    def requirements_response(choice, *, allow_tools=True):
+        try:
+            answer, reason = choice["message"], choice["finish_reason"]
+            calls = answer.get("tool_calls") or []
+            content = answer.get("content")
+        except (KeyError, TypeError, AttributeError):
+            raise ReviewError(translate("error.model_response")) from None
+        logger.info("Requirements model response: finish_reason=%s", reason if reason in (
+            "stop", "tool_calls", "length", "content_filter"
+        ) else "other")
+        if reason == "length":
+            raise ReviewError(translate("error.requirements_output_limit"))
+        if reason == "content_filter":
+            raise ReviewError(translate("error.model_filter"))
+        if allow_tools and not calls and isinstance(content, str) and DSML in content:
+            calls = dsml_tool_calls(content)
+            answer = {**answer, "content": None}
+        if calls and allow_tools:
+            if not isinstance(calls, list) or not all(
+                isinstance(call, dict) and isinstance(call.get("id"), str)
+                and isinstance(call.get("function"), dict)
+                and isinstance(call["function"].get("name"), str)
+                and isinstance(call["function"].get("arguments"), str) for call in calls
+            ):
+                raise ReviewError(translate("error.model_response"))
+            return answer, calls
+        if not calls and reason == "stop" and isinstance(content, str) and content.strip() and DSML not in content:
+            try:
+                summary = json.loads(content)
+                if all(isinstance(summary[field], list) for field in ("requirements", "regressions")):
+                    return answer, []
+            except (KeyError, TypeError, ValueError):
+                pass
+            raise ReviewError(translate("error.model_response"))
+        raise ReviewError(translate("error.requirements_tools_unavailable" if calls else "error.model_interrupted"))

@@ -208,7 +208,7 @@ def secret(path):
     return value
 
 
-REVIEW_LIMITS = {"timeout": (900, 1, 7200), "ai_timeout": (180, 1, 1800), "retries": (1, 1, 10)}
+REVIEW_LIMITS = {"timeout": (1200, 1, 7200), "ai_timeout": (300, 1, 1800), "retries": (0, 0, 10)}
 
 
 def make_reviewer(endpoint, model, token, engine, values=None):
@@ -308,7 +308,7 @@ def open_queue(path):
         columns = {row[1] for row in db.execute("PRAGMA table_info(review_jobs)")}
         for name, kind in (("user_id", "INTEGER"), ("started", "REAL"),
                            ("notice", "INTEGER NOT NULL DEFAULT 0"), ("running", "INTEGER NOT NULL DEFAULT 0"),
-                           ("publish_message_id", "INTEGER")):
+                           ("publish_message_id", "INTEGER"), ("retry_of", "INTEGER")):
             if name not in columns:
                 db.execute(f"ALTER TABLE review_jobs ADD COLUMN {name} {kind}")
         db.execute("""CREATE TABLE IF NOT EXISTS gitlab_results (
@@ -342,10 +342,11 @@ def permits(project, user_id, chat_id, users, chats):
                 (chat_id == user_id or (chat_id in chats and (project.chats is None or chat_id in project.chats))))
 
 
-def enqueue(db, update_id, chat_id, user_id, project, iid, *, legacy_project=None, user_limit=2147483647, total_limit=2147483647):
+def enqueue(db, update_id, chat_id, user_id, project, iid, *, legacy_project=None, user_limit=2147483647,
+            total_limit=2147483647, retry_of=None):
     with db:
-        result = db.execute("""INSERT INTO review_jobs (update_id, chat_id, user_id, project, mr_iid)
-            SELECT ?, ?, ?, ?, ?
+        result = db.execute("""INSERT INTO review_jobs (update_id, chat_id, user_id, project, mr_iid, retry_of)
+            SELECT ?, ?, ?, ?, ?, ?
             WHERE NOT EXISTS (
                 SELECT 1 FROM review_jobs
                 WHERE project IN (?, ?) AND mr_iid = ?
@@ -355,7 +356,7 @@ def enqueue(db, update_id, chat_id, user_id, project, iid, *, legacy_project=Non
               AND (SELECT COUNT(*) FROM review_jobs WHERE
                     status IN ('pending','tracker_pending','git_pending')) < ?
             ON CONFLICT(update_id) DO NOTHING""",
-                            (update_id, chat_id, user_id, project, iid, project, legacy_project, iid,
+                            (update_id, chat_id, user_id, project, iid, retry_of, project, legacy_project, iid,
                              user_id, user_limit, total_limit))
         if result.rowcount != 1:
             replay, duplicate, user_full = db.execute("""SELECT
@@ -691,6 +692,15 @@ def review_summary(snapshot, status, confirmed, duplicates=0):
 
 REVIEW_RESULT_STATUSES = {"awaiting_publish", "publish_pending", "publish_failed",
                           "publish_stale", "published", "analysis_only", "review_control"}
+REVIEW_FAILURE_STATUSES = {"git_failed", "review_failed", "review_export_failed"}
+
+
+def can_retry_review(status, snapshot):
+    if status in REVIEW_FAILURE_STATUSES:
+        return True
+    review = (snapshot or {}).get("review")
+    return (status in REVIEW_RESULT_STATUSES and isinstance(review, dict)
+            and (review["coverage"]["partial"] or review.get("requirements_review", {}).get("failed")))
 
 
 def review_buttons(project, job_id, status):
@@ -726,18 +736,43 @@ def review_markdown(snapshot, status, counts, link, iid, tracker_host):
                                    model=escape(item["model"]), seconds=item["seconds"],
                                    status=translate("routing.failed") if item.get("failed") else ""))
         lines.append("")
+    if recovered := snapshot.get("git_recovered_files"):
+        lines.extend([translate("report.git_recovered", count=recovered), ""])
+    if supplemental := result.get("supplemental_diff"):
+        key = "report.supplemental_diff_failed" if supplemental["failed"] else "report.supplemental_diff"
+        lines.extend([translate(key, count=supplemental["files"]), ""])
+    if verification := result.get("requirements_review"):
+        key = "report.requirements_review_failed" if verification["failed"] else "report.requirements_review"
+        lines.extend([translate(key, count=verification["verified"]), ""])
+    for field in ("omitted", "clipped"):
+        if paths := result["coverage"].get(field):
+            lines.extend([translate(f"report.diff_{field}"), ""])
+            lines.extend(f"- {escape(path)}" for path in paths)
+            lines.append("")
+    def table_cell(value):
+        return re.sub(r"([\\|`*_\[\]])", r"\\\1", escape(" ".join(value.split())))
+
     if requirements := result.get("requirements"):
         statuses = messages("requirement")
-
-        def table_cell(value):
-            return re.sub(r"([\\|`*_\[\]])", r"\\\1", escape(" ".join(value.split())))
-
         lines.extend([translate("report.requirements_title"), "",
                       translate("report.requirements_columns"), "| --- | --- | --- |"])
         for row in requirements:
             criterion = table_cell(row["criterion"])
             evidence = table_cell(row["evidence"])
             lines.append(f"| {criterion} | {statuses[row['status']]} | {evidence} |")
+        lines.append("")
+    if "regressions" in result:
+        regressions = result["regressions"]
+        statuses = messages("regression")
+        lines.extend([translate("report.regressions_title"), ""])
+        if regressions:
+            lines.extend([translate("report.regressions_columns"), "| --- | --- | --- |"])
+            for row in regressions:
+                lines.append(
+                    f"| {table_cell(row['scenario'])} | {statuses[row['status']]} | {table_cell(row['evidence'])} |"
+                )
+        else:
+            lines.append(translate("report.regressions_empty"))
         lines.append("")
     levels = messages("severity")
     for index, finding in enumerate(result["findings"], 1):
@@ -782,6 +817,8 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
         text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru")
         if error:
             text += f" {error}"
+        if snapshot["review"].get("requirements_review", {}).get("failed"):
+            text += " " + translate("result.requirements_review_failed")
         buttons = review_buttons(project, job_id, status)
     elif status == "review_control":
         text = translate("result.control_complete")
@@ -791,6 +828,8 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
         text = translate("result.no_reviewer")
     else:
         text = error or translate("result.job_failed")
+    if project and can_retry_review(status, snapshot):
+        buttons.append([{"text": translate("button.retry_review"), "callback_data": f"retry_review:{job_id}"}])
     link = project.gitlab.link(project.path, iid) if project else ""
     label = f"MR !{iid}"
     if link and status != "denied":
@@ -878,8 +917,17 @@ def run_job(db, job, projects, token, users, chats, dialogue=None, *, first_stag
             with project.repositories.checkout(project.path, iid, snapshot["diff_refs"]) as checkout:
                 logger.info("Git checkout ready: job=%s project=%r mr=%s", job_id, key, iid)
                 if isinstance(project.reviewer, AgentReviewer):
+                    project.repositories.recover_snapshot(checkout, snapshot)
+                    previous = db.execute("""SELECT previous.snapshot FROM review_jobs j
+                        JOIN gitlab_results previous ON previous.update_id=j.retry_of
+                        WHERE j.update_id=?""", (job_id,)).fetchone()
+                    if previous and previous[0]:
+                        previous_chunks = json.loads(previous[0]).get("review_chunks")
+                        if previous_chunks and "review_chunks" not in snapshot:
+                            snapshot["review_chunks"] = previous_chunks
                     result = project.reviewer.review(
-                        project.gitlab, snapshot, project.path, job_id=job_id,
+                        project.gitlab, snapshot, project.path, checkout=checkout, job_id=job_id,
+                        checkpoint=lambda: save(db, job_id, "git_pending", snapshot),
                         cancelled=lambda: db.execute("SELECT status FROM review_jobs WHERE update_id=?",
                                                      (job_id,)).fetchone()[0] == "cancelled",
                     )
@@ -1009,14 +1057,17 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, users, ch
     legacy = project.path if resolve_project(projects, project.path) is project else None
     if db.execute("SELECT 1 FROM review_jobs WHERE update_id=?", (update_id,)).fetchone():
         return voiced(translate("queue.mr_waiting", iid=iid), category="duplicate"), []
-    active = db.execute("""SELECT status, started FROM review_jobs WHERE project IN (?, ?) AND mr_iid=?
+    active = db.execute("""SELECT j.status, j.started, r.snapshot FROM review_jobs j
+        LEFT JOIN gitlab_results r USING(update_id) WHERE j.project IN (?, ?) AND j.mr_iid=?
         AND status IN ('pending','tracker_pending','git_pending','publish_pending') LIMIT 1""",
                         (project.key, legacy, iid)).fetchone()
     if active:
         if active[1] is not None and (status_only or active[0] in {"pending", "tracker_pending"}):
-            status, started = active
+            status, started, raw = active
             stage = REVIEW_QUEUE[status]
             text = translate("queue.active_stage", iid=iid, stage=stage, elapsed=chartime(started))
+            if status == "git_pending" and raw and (chunks := json.loads(raw).get("review_chunks", {}).get("chunks")):
+                text += " " + translate("queue.saved_chunks", count=len(chunks))
             return voiced(text, category="review_status"), []
         return voiced(translate("queue.already_active", iid=iid), category="duplicate"), []
     if status_only:
@@ -1251,7 +1302,7 @@ def handle_message(db, token, message, update_id, username, projects, users, cha
     notify(token, chat_id, reply, reply_parameters={"message_id": message["message_id"]})
 
 
-CALLBACK = re.compile(r"(code|context_cancel|publish|report):([0-9]{1,18})")
+CALLBACK = re.compile(r"(code|context_cancel|publish|report|retry_review):([0-9]{1,18})")
 
 
 def send_review_report(db, token, query, project, job_id, iid, status, snapshot):
@@ -1269,7 +1320,7 @@ def send_review_report(db, token, query, project, job_id, iid, status, snapshot)
     return translate("report.sent"), "report_sent"
 
 
-def handle_callback(db, token, query, projects, users, chats, dialogue=None):
+def handle_callback(db, token, query, projects, users, chats, dialogue=None, *, update_id=None):
     answer = translate("callback.unavailable")
     category = "callback_error"
     clear_context_buttons = None
@@ -1290,10 +1341,21 @@ def handle_callback(db, token, query, projects, users, chats, dialogue=None):
             project = resolve_project(projects, key)
             user = query["from"]["id"]
             if query.get("message", {}).get("chat", {}).get("id") == chat and permits(project, user, chat, users, chats):
-                snapshot = json.loads(raw)
+                snapshot = json.loads(raw or "{}")
                 if action == "report":
                     if status in REVIEW_RESULT_STATUSES and snapshot.get("review"):
                         answer, category = send_review_report(db, token, query, project, job_id, iid, status, snapshot)
+                elif action == "retry_review":
+                    if (update_id is not None and can_retry_review(status, snapshot)
+                            and (user == owner or (dialogue and user in dialogue.admins))):
+                        legacy = project.path if resolve_project(projects, project.path) is project else None
+                        limits = ({"user_limit": dialogue.limits["user_jobs"], "total_limit": dialogue.limits["total_jobs"]}
+                                  if dialogue else {})
+                        queued = enqueue(db, update_id, chat, user, project.key, iid, legacy_project=legacy,
+                                         retry_of=int(job_id), **limits)
+                        answer = translate(f"callback.retry_review_{queued}")
+                        if queued in {"ready", "waiting"}:
+                            category = "enqueued"
                 else:
                     canonical = next(name for name, candidate in projects.items() if candidate is project)
                     legacy = project.path if resolve_project(projects, project.path) is project else None
@@ -1380,7 +1442,8 @@ def poll_once(db_path, token, projects, users, chats, offset, username, dialogue
             if "message" in update:
                 handle_message(db, token, update["message"], update["update_id"], username, projects, users, chats, dialogue)
             elif "callback_query" in update:
-                handle_callback(db, token, update["callback_query"], projects, users, chats, dialogue)
+                handle_callback(db, token, update["callback_query"], projects, users, chats, dialogue,
+                                update_id=update["update_id"])
             offset = update["update_id"] + 1
     return offset, username
 

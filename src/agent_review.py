@@ -1,4 +1,5 @@
 from base64 import b64encode
+from hashlib import sha256
 import json
 import logging
 import os
@@ -65,6 +66,7 @@ def assess_requirements(task, batches, incomplete):
                *(item.get("text") for item in task.get("images", []))]
     sources = [" ".join(source.split()) for source in sources if isinstance(source, str)]
     grouped = {}
+    code_needed = {}
     for batch in batches:
         if not isinstance(batch, list):
             continue
@@ -81,6 +83,8 @@ def assess_requirements(task, batches, incomplete):
                 continue
             judgments = grouped.setdefault(criterion, {})
             judgments.setdefault(status, evidence.strip())
+            if "needs_code" in row:
+                code_needed[criterion] = code_needed.get(criterion, False) or row["needs_code"] is True
 
     assessments = []
     for criterion, judgments in grouped.items():
@@ -93,7 +97,10 @@ def assess_requirements(task, batches, incomplete):
             if incomplete and status in ("met", "unmet"):
                 status = "unverified"
                 evidence = translate("evidence.partial") + evidence
-        assessments.append({"criterion": criterion, "status": status, "evidence": evidence})
+        row = {"criterion": criterion, "status": status, "evidence": evidence}
+        if criterion in code_needed:
+            row["needs_code"] = code_needed[criterion] or len(verified) > 1
+        assessments.append(row)
     return assessments
 
 
@@ -119,6 +126,31 @@ def changed_lines(patch):
             old_left -= 1
             new_left -= 1
     return old_changed, new_changed
+
+
+def assess_regressions(batches):
+    scenarios = {}
+    for batch in batches:
+        if not isinstance(batch, list):
+            continue
+        for row in batch:
+            if not isinstance(row, dict):
+                continue
+            scenario, status, evidence = (row.get(key) for key in ("scenario", "status", "evidence"))
+            if not all(isinstance(value, str) and value.strip() for value in (scenario, status, evidence)):
+                continue
+            if status not in {"checked", "risk", "unverified"}:
+                continue
+            scenario = " ".join(scenario.split())[:200]
+            existing = scenarios.get(scenario.casefold())
+            if not existing or {"checked": 0, "unverified": 1, "risk": 2}[status] > {
+                "checked": 0, "unverified": 1, "risk": 2
+            }[existing["status"]]:
+                scenarios[scenario.casefold()] = {
+                    "scenario": scenario, "status": status, "evidence": evidence.strip()[:600],
+                    "needs_code": row.get("needs_code") is True,
+                }
+    return list(scenarios.values())
 
 
 def validate_review(raw, metadata, snapshot):
@@ -218,6 +250,7 @@ def validate_review(raw, metadata, snapshot):
     result["requirements"] = assess_requirements(
         snapshot.get("task_context"), batches, result["coverage"]["partial"],
     )
+    result["regressions"] = assess_regressions(metadata.get("regression_batches") or [review.get("regressions")])
     return result
 
 
@@ -256,9 +289,10 @@ def reconcile_findings(result, candidates, batches):
 
 
 class AgentReviewer:
-    def __init__(self, endpoint, model, token, *, prompt_file=None, timeout=900, ai_timeout=180, retries=1, image_model=None,
+    def __init__(self, endpoint, model, token, *, prompt_file=None, timeout=1200, ai_timeout=300, retries=0, image_model=None,
                  deep_model=None, deep_ai_timeout=None):
-        self.instructions = load_prompt("review", prompt_file) + "\n\n" + load_prompt("agent-review-format")
+        self.instructions = "\n\n".join((load_prompt("review", prompt_file), load_prompt("agent-review-format"),
+                                         load_prompt("agent-regressions")))
         self.timeout = timeout
         self.ai_timeout = ai_timeout
         self.retries = retries
@@ -296,56 +330,130 @@ class AgentReviewer:
                 raise ValueError("Empty image description")
         return text.strip()[:3000]
 
-    def review(self, gitlab, snapshot, project, *, cancelled=lambda: False, job_id=None):
-        if not self.deep_model:
-            return self._review_once(gitlab, snapshot, project, self.model, cancelled=cancelled, job_id=job_id)
-
-        passes = []
-        candidates = []
-
-        def run(stage, model, reason, *, screening=False):
-            if cancelled():
-                raise ReviewError(translate("error.cancelled"))
-            logger.info("job=%s review_stage=%s model=%s reason=%s", job_id, stage, model, reason or "-")
-            started = monotonic()
-            entry = {"model": model, "stage": stage}
-            passes.append(entry)
-            try:
-                result = self._review_once(gitlab, snapshot, project, model, cancelled=cancelled,
-                                           screening=screening, reason=reason, candidates=candidates, job_id=job_id)
-            except ReviewExportError:
-                entry["failed"] = True
-                raise
-            finally:
-                entry["seconds"] = round(monotonic() - started, 1)
-            entry["usage"] = result["usage"]
-            entry["coverage"] = result["coverage"]
-            entry["requests"] = result["requests"]
-            return result
-
-        reason = direct_review_reason(snapshot)
-        if reason is None:
-            try:
-                result = run("screening", self.model, None, screening=True)
-            except ReviewExportError:
-                reason = "screening_failed"
-            else:
-                decision = result.pop("screening_reason")
-                candidates = result["findings"]
-                if result["coverage"]["partial"]:
-                    reason = "partial"
-                elif decision == "simple" and any(row["status"] == "unverified" for row in result["requirements"]):
-                    reason = "missing_context"
-                else:
-                    reason = decision
-
-        if reason != "simple":
-            result = run("deep", self.deep_model, reason)
-        result["route"] = {"reason": reason, "passes": passes}
+    def review(self, gitlab, snapshot, project, *, checkout=None, cancelled=lambda: False, job_id=None,
+               checkpoint=None):
+        result = self._review(gitlab, snapshot, project, cancelled=cancelled, job_id=job_id, checkpoint=checkpoint)
+        model = result.get("route", {}).get("passes", [{}])[-1].get("model", self.model)
+        task = snapshot.get("task_context")
+        regressions = result.get("regressions", [])
+        if checkout is not None and (
+            (result["coverage"]["total_chunks"] > 1 and (task or regressions))
+            or (task and (not result["requirements"] or any(
+                row["status"] == "unverified" and row.get("needs_code", True) for row in result["requirements"]
+            )))
+            or any(row["needs_code"] for row in regressions)
+        ):
+            self.verify_requirements(checkout, snapshot, result, model, cancelled, job_id)
+        if result.get("recommendation") == "no_concerns_found" and (
+            any(row["status"] != "met" for row in result["requirements"])
+            or any(row["status"] != "checked" for row in result.get("regressions", []))
+        ):
+            result["recommendation"] = "needs_review"
         return result
 
-    def _review_once(self, gitlab, snapshot, project, model, *, cancelled, screening=False,
-                     reason=None, candidates=(), job_id=None):
+    def verify_requirements(self, checkout, snapshot, result, model, cancelled, job_id):
+        started = monotonic()
+        logger.info("job=%s requirements review started: model=%s", job_id, model)
+        evidence = []
+        checkpoints = []
+        failed = False
+        initial = {row["criterion"]: row for row in result["requirements"]}
+        try:
+            answer = Reviewer(self.endpoint, model, self.token).review_with_files(
+                checkout, {
+                    "head_sha": snapshot["diff_refs"]["head_sha"],
+                    "task_context": snapshot["task_context"],
+                    "requirements": result["requirements"],
+                    "regressions": result.get("regressions", []),
+                    "diff_findings": [
+                        {"title": finding["title"], "severity": finding["severity"], "position": finding["position"]}
+                        for finding in result["findings"]
+                    ],
+                    "changed_paths": [file["new_path"] for file in snapshot["diffs"]],
+                }, "requirements-review", cancelled=cancelled, deadline=started + min(self.timeout, 600),
+                evidence=evidence, checkpoints=checkpoints,
+            )
+            summary = json.loads(answer)
+            rows = summary["requirements"]
+            regressions = summary["regressions"]
+            if not isinstance(rows, list) or not isinstance(regressions, list):
+                raise ValueError("Expected requirements and regression lists")
+            checkpoints.append(summary)
+        except (ReviewError, ValueError, KeyError, TypeError) as exc:
+            if cancelled():
+                raise ReviewError(translate("error.cancelled")) from None
+            reason = str(exc) if isinstance(exc, ReviewError) else translate("error.model_response")
+            logger.warning("job=%s requirements review failed: %s", job_id, reason)
+            failed = True
+
+        read_lines = {}
+        for file in snapshot["diffs"]:
+            if file["new_path"] in result["coverage"]["omitted"] or file["new_path"] in result["coverage"]["clipped"]:
+                continue
+            _, new_lines = changed_lines(file["diff"])
+            read_lines.setdefault(file["new_path"], set()).update(new_lines)
+        for entry in evidence:
+            if entry["request"]["name"] == "read_file" and (path := entry["result"].get("path")):
+                read_lines.setdefault(path, set()).update(line for line, _ in entry["result"]["lines"])
+        def grounded(batch):
+            for row in batch:
+                if not isinstance(row, dict) or not isinstance(row.get("evidence"), str):
+                    continue
+                if row.get("status") == "unverified":
+                    yield row
+                    continue
+                refs = row.get("references")
+                if not isinstance(refs, list) or not refs or not all(
+                    isinstance(ref, list) and len(ref) == 2 and isinstance(ref[0], str)
+                    and type(ref[1]) is int and ref[1] in read_lines.get(ref[0], ()) for ref in refs
+                ):
+                    continue
+                locations = ", ".join(f"{path}:{line}" for path, line in refs)
+                yield {**row, "evidence": f"{row['evidence']} ({locations})"}
+
+        grounded_requirements = [row for batch in checkpoints for row in grounded(batch["requirements"])]
+        checked = assess_requirements(snapshot.get("task_context"), [grounded_requirements], incomplete=False)
+        resolved_criteria = {row["criterion"] for row in checked if row["status"] != "unverified"}
+        for row in grounded_requirements:
+            criterion = row.get("criterion")
+            aliases = row.get("aliases")
+            if isinstance(criterion, str) and criterion in resolved_criteria and isinstance(aliases, list):
+                for alias in aliases:
+                    if isinstance(alias, str) and alias not in resolved_criteria:
+                        initial.pop(alias, None)
+        for row in checked:
+            prior = initial.get(row["criterion"])
+            if (row["status"] != "unverified" or not prior or prior["status"] == "unverified"
+                    or row["evidence"].startswith(translate("evidence.conflicting"))):
+                initial[row["criterion"]] = row
+        result["requirements"] = list(initial.values())
+        confirmed_regressions = assess_regressions([list(grounded(batch["regressions"])) for batch in checkpoints])
+        resolved = {row["scenario"].casefold() for row in confirmed_regressions if row["status"] != "unverified"}
+        remaining = [row for row in result.get("regressions", [])
+                     if row["scenario"].casefold() not in resolved or row["status"] == "risk"]
+        result["regressions"] = assess_regressions([confirmed_regressions, remaining])
+        verified = sum(row["status"] != "unverified" for row in checked)
+        result["requirements_review"] = {"failed": failed, "verified": verified}
+        logger.info("job=%s requirements review finished: failed=%s verified=%s seconds=%.1f",
+                    job_id, failed, verified, monotonic() - started)
+
+    def _review(self, gitlab, snapshot, project, *, cancelled, job_id, checkpoint):
+        if cancelled():
+            raise ReviewError(translate("error.cancelled"))
+        reason = direct_review_reason(snapshot) if self.deep_model else None
+        model = self.deep_model if reason else self.model
+        stage = "deep" if reason else "primary"
+        logger.info("job=%s review_stage=%s model=%s reason=%s", job_id, stage, model, reason or "simple")
+        started = monotonic()
+        result = self._review_once(gitlab, snapshot, project, model, cancelled=cancelled, job_id=job_id,
+                                   checkpoint=checkpoint)
+        result["route"] = {"reason": reason or "simple", "passes": [{
+            "stage": stage, "model": model, "seconds": round(monotonic() - started, 1),
+            "usage": result["usage"], "requests": result["requests"], "coverage": result["coverage"],
+        }]}
+        return result
+
+    def _review_once(self, gitlab, snapshot, project, model, *, cancelled, job_id=None, checkpoint=None):
         if not gitlab.is_current(project, snapshot):
             raise ReviewError(translate("error.agent_stale"))
         started = monotonic()
@@ -360,33 +468,20 @@ class AgentReviewer:
                      "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
                      "ALL_PROXY", "all_proxy")
             env = {name: os.environ[name] for name in names if name in os.environ}
-            instructions = self.instructions
-            if reason:
-                instructions += "\n\n" + load_prompt("agent-deep-review").format(reason=translate(f"routing.{reason}"))
-            if candidates:
-                candidate_file = directory / "screening-findings.json"
-                records = []
-                for index, finding in enumerate(candidates, 1):
-                    position = finding["position"]
-                    side = "old" if "old_line" in position else "new"
-                    records.append({
-                        "id": index, "side": side, "path": position[f"{side}_path"],
-                        "start": position[f"{side}_line"], "end": finding["end_line"],
-                        "severity": finding["severity"], "title": finding["title"], "body": finding["body"],
-                    })
-                candidate_file.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
-                env["REVIEW_BOT_SCREENING_FINDINGS"] = str(candidate_file)
             env.update({
-                "REVIEW_BOT_SCREENING": "1" if screening else "0",
                 "HOME": workdir, "LITELLM_LOCAL_MODEL_COST_MAP": "True",
                 "CONFIG__GIT_PROVIDER": "gitlab", "CONFIG__PUBLISH_OUTPUT": "false",
                 "CONFIG__USE_REPO_SETTINGS_FILE": "false", "CONFIG__PROPAGATE_TOOL_ERRORS": "true",
                 "CONFIG__REPO_CONTEXT_FILES": "[]", "PR_REVIEWER__REQUIRE_TICKET_ANALYSIS_REVIEW": "false",
+                "PR_REVIEWER__REQUIRE_ESTIMATE_EFFORT_TO_REVIEW": "false",
+                "PR_REVIEWER__REQUIRE_TESTS_REVIEW": "false",
+                "PR_REVIEWER__PERSISTENT_FINDING_STATE": "false",
                 "PR_REVIEWER__ENABLE_LARGE_PR_CHUNKING": "true",
+                "PR_REVIEWER__MAX_NUMBER_OF_CALLS": "8",
                 "CONFIG__MODEL": "openai/" + model, "CONFIG__FALLBACK_MODELS": "[]",
-                "CONFIG__CUSTOM_MODEL_MAX_TOKENS": "96000", "CONFIG__NUM_RETRIES": str(self.retries),
+                "CONFIG__CUSTOM_MODEL_MAX_TOKENS": "96000", "CONFIG__MAX_MODEL_TOKENS": "96000", "CONFIG__NUM_RETRIES": str(self.retries),
                 "CONFIG__AI_TIMEOUT": str(ai_timeout), "PR_REVIEWER__REQUIRE_MERGE_RECOMMENDATION": "true",
-                "PR_REVIEWER__EXTRA_INSTRUCTIONS": instructions,
+                "PR_REVIEWER__EXTRA_INSTRUCTIONS": self.instructions,
                 "GITLAB__URL": gitlab.base_url.removesuffix("/api/v4"), "GITLAB__AUTH_TYPE": "private_token",
                 "GITLAB__PERSONAL_ACCESS_TOKEN": gitlab.token, "OPENAI__KEY": self.token,
                 "OPENAI__API_BASE": self.endpoint.removesuffix("/chat/completions"),
@@ -409,6 +504,34 @@ class AgentReviewer:
                     "ARTIFACTS__ARTIFACT_LABEL": load_prompt("tracker-artifact-label"),
                     "ARTIFACTS__ARTIFACT_INSTRUCTIONS": load_prompt("agent-requirements", strip=False),
                 })
+            fingerprint = sha256(json.dumps([
+                VERSION, self.endpoint, model, snapshot["diff_refs"], snapshot.get("title"),
+                snapshot.get("description"), content if task else None, self.instructions,
+                env.get("ARTIFACTS__ARTIFACT_INSTRUCTIONS"), load_prompt("agent-template-replacements",
+                    Path(__file__).resolve().parents[1] / "prompts" / "agent-template-replacements.json"),
+            ], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            checkpoints = directory / "chunks"
+            checkpoints.mkdir()
+            saved = snapshot.get("review_chunks", {})
+            chunks = dict(saved.get("chunks", {})) if saved.get("fingerprint") == fingerprint else {}
+            if saved and not chunks:
+                snapshot.pop("review_chunks", None)
+                if checkpoint is not None:
+                    checkpoint()
+            for key, prediction in chunks.items():
+                if re.fullmatch(r"[a-f0-9]{64}", key) and isinstance(prediction, str):
+                    (checkpoints / key).write_text(prediction, encoding="utf-8")
+
+            def save_chunks():
+                changed = False
+                for path in checkpoints.iterdir():
+                    if re.fullmatch(r"[a-f0-9]{64}", path.name) and path.name not in chunks:
+                        chunks[path.name] = path.read_text(encoding="utf-8")
+                        changed = True
+                if changed:
+                    snapshot["review_chunks"] = {"fingerprint": fingerprint, "chunks": chunks}
+                    if checkpoint is not None:
+                        checkpoint()
             logger.info("job=%s engine=PR-Agent version=%s model=%s diff_bytes=%s tracker_bytes=%s",
                         job_id, VERSION, model, source.stat().st_size,
                         artifact.stat().st_size if task else 0)
@@ -430,6 +553,7 @@ class AgentReviewer:
                         deadline = monotonic() + self.timeout
                         try:
                             while process.poll() is None:
+                                save_chunks()
                                 for event in progress:
                                     logger.info("job=%s PR-Agent pid=%d %s", job_id, process.pid, event.rstrip())
                                 if cancelled():
@@ -448,6 +572,8 @@ class AgentReviewer:
                                 logger.info("job=%s PR-Agent pid=%d %s", job_id, process.pid, event.rstrip())
                             if process.poll() is None:
                                 process.kill()
+                                process.wait()
+                            save_chunks()
                     logger.info("PR-Agent exited: pid=%d exit=%d seconds=%.1f",
                                 process.pid, process.returncode, monotonic() - started)
             except OSError:
@@ -474,12 +600,6 @@ class AgentReviewer:
                 raise ReviewExportError(translate("error.agent_bad_json")) from None
             details["tracker_truncated"] = bool(task and len(content) > ARTIFACT_LIMIT)
             result = validate_review(raw, details, snapshot)
-            if candidates:
-                batches = (details.get("finding_decision_batches", []) if details["total_chunks"] > 1
-                           else [raw["review"].get("screening_findings")])
-                result["screening_audit"] = reconcile_findings(result, candidates, batches)
-            if screening:
-                result["screening_reason"] = screening_reason(raw, details)
             unknown = sum(finding["severity"] == "unknown" for finding in result["findings"])
             if unknown:
                 logger.warning("PR-Agent findings without severity: project=%r mr=%s count=%d",
