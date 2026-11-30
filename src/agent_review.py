@@ -256,7 +256,8 @@ def reconcile_findings(result, candidates, batches):
 
 
 class AgentReviewer:
-    def __init__(self, endpoint, model, token, *, prompt_file=None, timeout=900, ai_timeout=180, retries=1, image_model=None, deep_model=None):
+    def __init__(self, endpoint, model, token, *, prompt_file=None, timeout=900, ai_timeout=180, retries=1, image_model=None,
+                 deep_model=None, deep_ai_timeout=None):
         self.instructions = load_prompt("review", prompt_file) + "\n\n" + load_prompt("agent-review-format")
         self.timeout = timeout
         self.ai_timeout = ai_timeout
@@ -264,6 +265,7 @@ class AgentReviewer:
         self.endpoint = endpoint
         self.model = model
         self.deep_model = deep_model
+        self.deep_ai_timeout = ai_timeout if deep_ai_timeout is None else deep_ai_timeout
         self.token = token
         self.image_model = image_model or model
         self.publication_reviewer = Reviewer(endpoint, model, token)
@@ -349,6 +351,7 @@ class AgentReviewer:
         if not gitlab.is_current(project, snapshot):
             raise ReviewError(translate("error.agent_stale"))
         started = monotonic()
+        ai_timeout = self.deep_ai_timeout if model == self.deep_model else self.ai_timeout
         with TemporaryDirectory(prefix="review-agent-") as workdir:
             directory = Path(workdir)
             source = directory / "snapshot.json"
@@ -384,7 +387,7 @@ class AgentReviewer:
                 "PR_REVIEWER__ENABLE_LARGE_PR_CHUNKING": "true",
                 "CONFIG__MODEL": "openai/" + model, "CONFIG__FALLBACK_MODELS": "[]",
                 "CONFIG__CUSTOM_MODEL_MAX_TOKENS": "96000", "CONFIG__NUM_RETRIES": str(self.retries),
-                "CONFIG__AI_TIMEOUT": str(self.ai_timeout), "PR_REVIEWER__REQUIRE_MERGE_RECOMMENDATION": "true",
+                "CONFIG__AI_TIMEOUT": str(ai_timeout), "PR_REVIEWER__REQUIRE_MERGE_RECOMMENDATION": "true",
                 "PR_REVIEWER__EXTRA_INSTRUCTIONS": instructions,
                 "GITLAB__URL": gitlab.base_url.removesuffix("/api/v4"), "GITLAB__AUTH_TYPE": "private_token",
                 "GITLAB__PERSONAL_ACCESS_TOKEN": gitlab.token, "OPENAI__KEY": self.token,
@@ -425,7 +428,7 @@ class AgentReviewer:
                         stderr=subprocess.STDOUT,
                     ) as process:
                         logger.info("PR-Agent started: project=%r mr=%s pid=%d timeout=%ss model_timeout=%ss",
-                                    project, snapshot["iid"], process.pid, self.timeout, self.ai_timeout)
+                                    project, snapshot["iid"], process.pid, self.timeout, ai_timeout)
                         deadline = monotonic() + self.timeout
                         try:
                             while process.poll() is None:

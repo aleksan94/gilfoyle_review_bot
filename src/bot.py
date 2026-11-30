@@ -177,7 +177,7 @@ def configure_reviewer():
         "prompt_file": os.getenv("REVIEW_PROMPT_FILE"),
         "image_model": os.getenv("REVIEW_IMAGE_MODEL"),
         "deep_model": os.getenv("REVIEW_DEEP_MODEL"),
-        **{name: int(os.environ["REVIEW_" + name.upper()]) for name in REVIEW_LIMITS
+        **{name: int(os.environ["REVIEW_" + name.upper()]) for name in (*REVIEW_LIMITS, "deep_ai_timeout")
            if "REVIEW_" + name.upper() in os.environ},
     })
 
@@ -225,8 +225,10 @@ def make_reviewer(endpoint, model, token, engine, values=None):
     if engine == "python":
         return Reviewer(endpoint, model, token)
     limits = {name: setting(values, name, *bounds) for name, bounds in REVIEW_LIMITS.items()}
+    deep_ai_timeout = setting(values, "deep_ai_timeout", *REVIEW_LIMITS["ai_timeout"]) if "deep_ai_timeout" in values else None
     return AgentReviewer(endpoint, model, token, prompt_file=values.get("prompt_file"),
-                         image_model=values.get("image_model"), deep_model=deep_model, **limits)
+                         image_model=values.get("image_model"), deep_model=deep_model,
+                         deep_ai_timeout=deep_ai_timeout, **limits)
 
 
 def configure_projects(root, config=None):
