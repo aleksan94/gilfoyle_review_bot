@@ -60,9 +60,9 @@ class OpenCodeReviewer(AgentReviewer):
             prompt = "\n\n".join((self.instructions, load_prompt("agent-requirements"),
                                   load_prompt("opencode-review").format(checkout=checkout, context=context),
                                   load_prompt("opencode-result")))
-            logger.info("job=%s OpenCode started sha=%s model=%s files=%d context_bytes=%d timeout=%ss limits=%s",
+            logger.info("job=%s OpenCode started sha=%s model=%s files=%d context_bytes=%d prompt_bytes=%d timeout=%ss limits=%s",
                         job_id, snapshot["diff_refs"]["head_sha"], model, len(files),
-                        context.stat().st_size, self.timeout, self.model_limits(model))
+                        context.stat().st_size, len(prompt.encode("utf-8")), self.timeout, self.model_limits(model))
             raw, usage, requests, reads = self.run(directory, inputs, checkout, model, prompt, cancelled, job_id)
         if not gitlab.is_current(project, snapshot):
             raise ReviewError(translate("error.agent_stale_during_review"))
@@ -154,7 +154,9 @@ class OpenCodeReviewer(AgentReviewer):
                                     "--model", f"review-api/{model}"],
                                    cwd=directory, env=env, stdin=stdin, stdout=stdout,
                                    stderr=subprocess.DEVNULL, start_new_session=True) as process):
-                deadline = monotonic() + self.timeout
+                started = monotonic()
+                step_started = started
+                deadline = started + self.timeout
                 try:
                     while True:
                         position = stream.tell()
@@ -165,6 +167,9 @@ class OpenCodeReviewer(AgentReviewer):
                             match event.get("type"):
                                 case "step_start":
                                     answer.clear()
+                                    step_started = monotonic()
+                                    logger.info("job=%s OpenCode step=%d status=started elapsed_seconds=%.3f",
+                                                job_id, requests + 1, step_started - started)
                                 case "step_finish":
                                     requests += 1
                                     finish = part.get("reason")
@@ -172,7 +177,8 @@ class OpenCodeReviewer(AgentReviewer):
                                     for key, name in TOKEN_KEYS.items():
                                         if type(tokens.get(key)) is int:
                                             usage[name] = usage.get(name, 0) + tokens[key]
-                                    logger.info("job=%s OpenCode step=%d usage=%s", job_id, requests, usage)
+                                    logger.info("job=%s OpenCode step=%d seconds=%.3f finish=%s usage=%s",
+                                                job_id, requests, monotonic() - step_started, finish, usage)
                                 case "tool_use":
                                     tool = part.get("tool")
                                     state = part.get("state") or {}
@@ -182,7 +188,8 @@ class OpenCodeReviewer(AgentReviewer):
                                             reads.setdefault(display["path"], []).append(
                                                 (display["lineStart"], display["lineEnd"]))
                                     if tool in READ_TOOLS:
-                                        logger.info("job=%s OpenCode tool=%s", job_id, tool)
+                                        logger.info("job=%s OpenCode step=%d tool=%s elapsed_seconds=%.3f",
+                                                    job_id, requests + 1, tool, monotonic() - started)
                                 case "text":
                                     answer.append(part["text"])
                                 case "error":

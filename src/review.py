@@ -186,7 +186,7 @@ class Reviewer:
             if timeout <= 0:
                 raise ReviewError(translate("error.model_timeout"))
         try:
-            with model_request(operation, self.model, timeout):
+            with model_request(operation, self.model, timeout, request_bytes=len(request.data)):
                 with self.opener.open(request, timeout=timeout) as response:
                     choice = json.load(response)["choices"][0]
                     if focused and deadline is not None and monotonic() >= deadline:

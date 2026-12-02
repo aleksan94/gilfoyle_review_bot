@@ -6,7 +6,7 @@ import re
 import sqlite3
 import time
 import tomllib
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
@@ -22,6 +22,7 @@ from git_repository import GitError, GitRepositoryCache
 from gitlab import TASK_KEY, GitLab, find_task_keys
 from localization import messages, translate
 from opencode_review import OpenCodeReviewer
+from process_logs import review_job
 from review import ReviewError, Reviewer
 from tracker import Tracker, TrackerIssueNotFound
 
@@ -584,13 +585,37 @@ def task_status(project, snapshot):
     return "tracker_pending"
 
 
-def load_context(project, snapshot):
-    describe_image = project.reviewer.describe_image if isinstance(project.reviewer, AgentReviewer) else None
+@contextmanager
+def review_timing(job_id, operation, **details):
+    started = time.monotonic()
+    dimensions = "".join(f" {key}={value}" for key, value in details.items())
+    logger.info("job=%s operation=%s status=started%s", job_id, operation, dimensions)
+    outcome = "completed"
+    token = review_job.set(job_id)
+    try:
+        yield
+    except BaseException:
+        outcome = "failed"
+        raise
+    finally:
+        review_job.reset(token)
+        logger.info("job=%s operation=%s status=%s seconds=%.3f%s",
+                    job_id, operation, outcome, time.monotonic() - started, dimensions)
+
+
+def load_context(project, snapshot, job_id=None):
+    describe_image = None
+    if isinstance(project.reviewer, AgentReviewer):
+        def describe_image(data, mime, source_text, *, timeout):
+            with review_timing(job_id, "tracker_image_model", image_bytes=len(data),
+                               source_bytes=len(source_text.encode("utf-8")), timeout=round(timeout, 1)):
+                return project.reviewer.describe_image(data, mime, source_text, timeout=timeout)
     key = snapshot["task_key"]
     for attempt in range(2):
         try:
             logger.info("Tracker context started: task=%r attempt=%d", key, attempt + 1)
-            snapshot["task_context"] = project.tracker.context(key, describe_image=describe_image)
+            with review_timing(job_id, "tracker_context", attempt=attempt + 1):
+                snapshot["task_context"] = project.tracker.context(key, describe_image=describe_image)
             snapshot["task_url"] = f"https://{project.tracker_host}/{quote(key, safe='')}"
             logger.info("Tracker context loaded: task=%r", key)
             return "git_pending"
@@ -944,7 +969,8 @@ def run_job(db, job, projects, token, admins, chats, dialogue=None, *, first_sta
     begin = time.monotonic()
     try:
         if status == "pending":
-            snapshot = project.gitlab.snapshot(project.path, iid)
+            with review_timing(job_id, "gitlab_snapshot"):
+                snapshot = project.gitlab.snapshot(project.path, iid)
             logger.info("GitLab snapshot loaded: job=%s project=%r mr=%s", job_id, key, iid)
             next_status = task_status(project, snapshot)
             legacy = project.path if resolve_project(projects, project.path) is project else None
@@ -954,7 +980,7 @@ def run_job(db, job, projects, token, admins, chats, dialogue=None, *, first_sta
                 next_status = "awaiting_context"
             save(db, job_id, next_status, snapshot, notice=next_status == "awaiting_context")
         elif status == "tracker_pending":
-            next_status = load_context(project, snapshot)
+            next_status = load_context(project, snapshot, job_id)
             save(db, job_id, next_status, snapshot, notice=next_status == "awaiting_context")
         elif status == "git_pending":
             if not (snapshot.get("task_context") or snapshot.get("confirmed_without_task")):
@@ -964,13 +990,15 @@ def run_job(db, job, projects, token, admins, chats, dialogue=None, *, first_sta
             if snapshot.get("confirmed_without_task") and not project.gitlab.is_current(
                     project.path, snapshot, task_source=lambda mr: saved_task_source(project, mr)):
                 raise StaleReview(translate("review.stale"))
-            with project.repositories.checkout(
-                project.path, iid, snapshot["diff_refs"],
-                symlinks=not isinstance(project.reviewer, OpenCodeReviewer),
-            ) as checkout:
-                logger.info("Git checkout ready: job=%s project=%r mr=%s", job_id, key, iid)
+            with ExitStack() as resources:
+                with review_timing(job_id, "git_checkout"):
+                    checkout = resources.enter_context(project.repositories.checkout(
+                        project.path, iid, snapshot["diff_refs"],
+                        symlinks=not isinstance(project.reviewer, OpenCodeReviewer),
+                    ))
                 if isinstance(project.reviewer, AgentReviewer):
-                    project.repositories.recover_snapshot(checkout, snapshot)
+                    with review_timing(job_id, "diff_recovery"):
+                        project.repositories.recover_snapshot(checkout, snapshot)
                     if not isinstance(project.reviewer, OpenCodeReviewer):
                         previous = db.execute("""SELECT previous.snapshot FROM review_jobs j
                             JOIN gitlab_results previous ON previous.update_id=j.retry_of
@@ -979,12 +1007,13 @@ def run_job(db, job, projects, token, admins, chats, dialogue=None, *, first_sta
                             previous_chunks = json.loads(previous[0]).get("review_chunks")
                             if previous_chunks and "review_chunks" not in snapshot:
                                 snapshot["review_chunks"] = previous_chunks
-                    result = project.reviewer.review(
-                        project.gitlab, snapshot, project.path, checkout=checkout, job_id=job_id,
-                        checkpoint=lambda: save(db, job_id, "git_pending", snapshot),
-                        cancelled=lambda: db.execute("SELECT status FROM review_jobs WHERE update_id=?",
-                                                     (job_id,)).fetchone()[0] == "cancelled",
-                    )
+                    with review_timing(job_id, "agent_review"):
+                        result = project.reviewer.review(
+                            project.gitlab, snapshot, project.path, checkout=checkout, job_id=job_id,
+                            checkpoint=lambda: save(db, job_id, "git_pending", snapshot),
+                            cancelled=lambda: db.execute("SELECT status FROM review_jobs WHERE update_id=?",
+                                                         (job_id,)).fetchone()[0] == "cancelled",
+                        )
                     snapshot["review"] = result
                     snapshot["publication_key"] = uuid4().hex
                     if (project.publication == "disabled" or not project.gitlab.write_token
@@ -996,8 +1025,10 @@ def run_job(db, job, projects, token, admins, chats, dialogue=None, *, first_sta
                         next_status = "awaiting_publish" if result["findings"] else "published"
                 elif project.reviewer:
                     refs = snapshot["diff_refs"]
-                    diff = project.repositories.diff(checkout, refs["base_sha"], refs["head_sha"])
-                    snapshot["review"] = project.reviewer.review(checkout, snapshot, project.path, diff)
+                    with review_timing(job_id, "git_diff"):
+                        diff = project.repositories.diff(checkout, refs["base_sha"], refs["head_sha"])
+                    with review_timing(job_id, "python_review", diff_bytes=len(diff.encode("utf-8"))):
+                        snapshot["review"] = project.reviewer.review(checkout, snapshot, project.path, diff)
                     next_status = "review_control"
                 else:
                     next_status = "gitlab_loaded"

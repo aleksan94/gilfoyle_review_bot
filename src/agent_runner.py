@@ -102,9 +102,14 @@ def main():
                 await previous_trace(event, info)
 
         request.extensions["trace"] = trace
-        progress(f"{prefix} http={phase}")
+        request_bytes = request.headers.get("content-length", "")
+        if not (request_bytes.isascii() and request_bytes.isdecimal()):
+            request_bytes = "unknown"
+        progress(f"{prefix} http={phase} request_bytes={request_bytes}")
         try:
-            return await send(client, request, **kwargs)
+            response = await send(client, request, **kwargs)
+            progress(f"{prefix} http=send_completed seconds={monotonic() - started:.1f}")
+            return response
         except httpx.HTTPError as exc:
             progress(f"{prefix} http=failed phase={phase} error_type={type(exc).__name__} "
                      f"seconds={monotonic() - started:.1f}")
