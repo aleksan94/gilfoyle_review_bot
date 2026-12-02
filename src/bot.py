@@ -1255,15 +1255,17 @@ def dialogue_action(db, update_id, chat, user, decision, dialogue, projects, adm
 
 def confirm_queue_action(db, confirmation, chat, user, dialogue, projects, admins, chats):
     if not telegram_access(user, chat, admins, chats):
-        return translate("queue.action_unavailable"), False
+        return translate("queue.action_unavailable"), False, False
     with db:
         row = db.execute("""DELETE FROM queue_confirmations WHERE id=? AND chat=? AND user=?
-            AND expires>=? RETURNING targets""", (confirmation, chat, user, time.time())).fetchone()
+            RETURNING expires, targets""", (confirmation, chat, user)).fetchone()
         if not row:
-            return translate("queue.confirmation_expired"), False
+            return translate("queue.confirmation_expired"), False, False
+        if row[0] < time.time():
+            return translate("queue.confirmation_expired"), False, True
         entries = {entry["id"]: entry for entry in queue_entries(db, projects, user, chat, admins, chats)}
-        cancelled = 0
-        for job, action in json.loads(row[0]):
+        cancelled = []
+        for job, action in json.loads(row[1]):
             running = action == "stop_current"
             entry = entries.get(job)
             if not entry or entry["running"] != running:
@@ -1273,12 +1275,16 @@ def confirm_queue_action(db, confirmation, chat, user, dialogue, projects, admin
                 continue
             if (running and not entry["code_running"]) or (not running and not (admin or entry["mine"])):
                 continue
-            cancelled += db.execute("UPDATE review_jobs SET status='cancelled', notice=0 WHERE update_id=?",
-                                    (job,)).rowcount
-            logger.info("Queue cancellation recorded: job=%s action=%s", job, action)
-    if cancelled:
-        return translate("queue.cancelled_count", cancelled=cancelled), True
-    return translate("queue.already_changed"), False
+            updated = db.execute("UPDATE review_jobs SET status='cancelled', notice=0 WHERE update_id=?", (job,))
+            if updated.rowcount:
+                cancelled.append((action, entry["mr"]))
+                logger.info("Queue cancellation recorded: job=%s action=%s", job, action)
+    if not cancelled:
+        return translate("queue.already_changed"), False, True
+    action, iid = cancelled[0]
+    if len(cancelled) == 1 and action != "clear_queue":
+        return translate("queue.review_cancelled", iid=iid), True, True
+    return translate("queue.cancelled_count", cancelled=len(cancelled)), True, True
 
 
 def handle_dialogue(db, token, chat, user, message, update_id, text, dialogue, projects, admins, chats, username):
@@ -1451,12 +1457,14 @@ def handle_callback(db, token, query, projects, admins, chats, dialogue=None, *,
     answer = translate("callback.unavailable")
     category = "callback_error"
     clear_context_buttons = None
+    replace_confirmation = False
     match = CALLBACK.fullmatch(query.get("data") or "")
     cancellation = re.fullmatch(r"cancel:([0-9]{1,18})", query.get("data") or "")
     if cancellation and dialogue:
-        answer, completed = confirm_queue_action(db, int(cancellation[1]),
-                                                 query.get("message", {}).get("chat", {}).get("id"),
-                                                 query["from"]["id"], dialogue, projects, admins, chats)
+        answer, completed, replace_confirmation = confirm_queue_action(
+            db, int(cancellation[1]), query.get("message", {}).get("chat", {}).get("id"),
+            query["from"]["id"], dialogue, projects, admins, chats,
+        )
         category = "queue_cancelled" if completed else "callback_error"
     elif match:
         action, job_id = match.groups()
@@ -1538,13 +1546,20 @@ def handle_callback(db, token, query, projects, admins, chats, dialogue=None, *,
                             elif action == "code":
                                 answer = translate("callback.mr_busy")
                                 category = "duplicate"
+    response = voiced(answer, category=category)
     try:
-        response = voiced(answer, category=category)
-        if len(response) > 200:
-            response = answer
-        telegram(token, "answerCallbackQuery", callback_query_id=query["id"], text=response)
+        callback_text = answer if replace_confirmation or len(response) > 200 else response
+        telegram(token, "answerCallbackQuery", callback_query_id=query["id"], text=callback_text)
     except (OSError, RuntimeError):
         logger.warning("Telegram callback acknowledgement failed")
+    if replace_confirmation and (message_id := query.get("message", {}).get("message_id")):
+        chat = query["message"]["chat"]["id"]
+        try:
+            telegram(token, "editMessageText", chat_id=chat, message_id=message_id, text=response,
+                     reply_markup={"inline_keyboard": []})
+        except (OSError, RuntimeError):
+            logger.warning("Telegram queue confirmation edit failed: chat=%s message=%s", chat, message_id)
+            notify(token, chat, response, reply_parameters={"message_id": message_id, "allow_sending_without_reply": True})
     if clear_context_buttons and (message_id := query.get("message", {}).get("message_id")):
         chat, project, iid = clear_context_buttons
         try:

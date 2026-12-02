@@ -22,7 +22,7 @@ class DialogueQueueTest(unittest.TestCase):
                                    self.dialogue, self.projects, self.users, self.chats)
 
     def confirm(self, user):
-        answer, _ = bot.confirm_queue_action(self.db, 100, -10, user, self.dialogue, self.projects,
+        answer, _, _ = bot.confirm_queue_action(self.db, 100, -10, user, self.dialogue, self.projects,
                                              self.users, self.chats)
         return answer
 
@@ -59,13 +59,39 @@ class DialogueQueueTest(unittest.TestCase):
         self.assertEqual([self.state(job) for job in (1, 2, 3)], ["cancelled", "pending", "pending"])
         self.assertIn("уже обработано", self.confirm(2))
 
+    @patch.object(bot, "telegram")
+    def test_confirmation_replaces_message_only_after_owner_confirms(self, telegram):
+        bot.enqueue(self.db, 1, -10, 1, self.key, "7")
+        self.request(1, "cancel_waiting", "!7")
+        query = {"id": "click", "data": "cancel:100",
+                 "message": {"chat": {"id": -10}, "message_id": 25}}
+
+        for user in (3, 1, 1):
+            with self.subTest(user=user, state=self.state(1)):
+                telegram.reset_mock()
+                was_pending = self.state(1) == "pending"
+                bot.handle_callback(self.db, "token", {**query, "from": {"id": user}},
+                                    self.projects, self.users, self.chats, self.dialogue)
+                methods = [call.args[1] for call in telegram.call_args_list]
+                if user == 1 and was_pending:
+                    self.assertEqual(self.state(1), "cancelled")
+                    self.assertEqual(methods, ["answerCallbackQuery", "editMessageText"])
+                    params = telegram.call_args.kwargs
+                    intro, facts = params["text"].split("\n\n")
+                    self.assertIn(intro, bot.VOICE["queue_cancelled"])
+                    self.assertEqual(facts, "MR !7 · Ревью отменено.")
+                    self.assertEqual(params["message_id"], 25)
+                    self.assertEqual(params["reply_markup"], {"inline_keyboard": []})
+                else:
+                    self.assertEqual(methods, ["answerCallbackQuery"])
+
     def test_stopped_review_cannot_publish_late_result(self):
         bot.enqueue(self.db, 1, -10, 1, self.key, "7")
         with self.db:
             self.db.execute("UPDATE review_jobs SET running=1, status='git_pending' WHERE update_id=1")
         self.assertFalse(self.request(1, "stop_current")[1])
         self.assertTrue(self.request(2, "stop_current")[1])
-        self.assertEqual(self.confirm(2), "Отменено заданий: 1.")
+        self.assertEqual(self.confirm(2), "MR !7 · Ревью отменено.")
         bot.save(self.db, 1, "publish_pending", {"review": {}}, notice=True)
         self.assertEqual(self.state(1), "cancelled")
 
@@ -75,7 +101,7 @@ class DialogueQueueTest(unittest.TestCase):
         self.assertEqual(bot.enqueue(self.db, 3, -10, 2, self.key, "8", total_limit=1), "total_limit")
         self.assertEqual(bot.enqueue(self.db, 5, -10, 1, self.key, "7", user_limit=1), "duplicate")
         self.assertTrue(self.request(1, "cancel_waiting", "!7")[1])
-        self.assertEqual(self.confirm(1), "Отменено заданий: 1.")
+        self.assertEqual(self.confirm(1), "MR !7 · Ревью отменено.")
         self.assertTrue(bot.enqueue(self.db, 4, -10, 1, self.key, "8", user_limit=1))
 
     def test_third_review_reports_personal_limit_without_generated_intro(self):

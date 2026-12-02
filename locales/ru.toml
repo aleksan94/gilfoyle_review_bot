@@ -167,6 +167,7 @@ confirm_clear = "Отменить ожидающие задания этого �
 confirm_review = "Отменить ревью MR !{iid}?"
 action_unavailable = "Действие недоступно."
 confirmation_expired = "Подтверждение устарело или уже обработано."
+review_cancelled = "MR !{iid} · Ревью отменено."
 cancelled_count = "Отменено заданий: {cancelled}."
 already_changed = "Эти задания уже сменили статус."
 
