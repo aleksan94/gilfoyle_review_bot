@@ -9,9 +9,9 @@ from localization import translate
 TASK_KEY = r"\b[A-Z0-9]+-[0-9]+\b"
 
 
-def find_task_keys(title, description, branch, tracker_host, pattern=TASK_KEY):
+def tracker_link_keys(text, tracker_host, pattern=TASK_KEY):
     keys = []
-    for link in re.findall(r"https://[^\s<>()\[\]\"']+", description):
+    for link in re.findall(r"https://[^\s<>()\[\]\"']+", text):
         try:
             url = urlsplit(link.rstrip(".,;"))
         except ValueError:
@@ -19,9 +19,13 @@ def find_task_keys(title, description, branch, tracker_host, pattern=TASK_KEY):
         key = url.path.strip("/")
         if url.netloc.lower() == tracker_host and re.fullmatch(pattern, key):
             keys.append(key)
-    if not keys:
-        keys.extend(match.group() for text in (title, branch) for match in re.finditer(pattern, text))
     return list(dict.fromkeys(keys))
+
+
+def find_task_keys(title, description, branch, tracker_host, pattern=TASK_KEY):
+    keys = tracker_link_keys(description, tracker_host, pattern)
+    return keys or list(dict.fromkeys(match.group() for text in (title, branch)
+                                      for match in re.finditer(pattern, text)))
 
 
 class NoRedirect(HTTPRedirectHandler):

@@ -19,7 +19,7 @@ from uuid import uuid4
 from agent_review import AgentReviewer, ReviewExportError
 from dialogue import configure_dialogue, dialogue_admin_ids, setting
 from git_repository import GitError, GitRepositoryCache
-from gitlab import TASK_KEY, GitLab, find_task_keys
+from gitlab import TASK_KEY, GitLab, find_task_keys, tracker_link_keys
 from localization import messages, translate
 from opencode_review import OpenCodeReviewer
 from process_logs import review_job
@@ -368,7 +368,7 @@ def permits(project, user_id, chat_id, admins, chats):
 
 
 def enqueue(db, update_id, chat_id, user_id, project, iid, *, legacy_project=None, user_limit=2147483647,
-            total_limit=2147483647, retry_of=None):
+            total_limit=2147483647, retry_of=None, requested_task=None):
     with db:
         result = db.execute("""INSERT INTO review_jobs (update_id, chat_id, user_id, project, mr_iid, retry_of)
             SELECT ?, ?, ?, ?, ?, ?
@@ -399,6 +399,9 @@ def enqueue(db, update_id, chat_id, user_id, project, iid, *, legacy_project=Non
                 outcome = "user_limit" if user_full else "total_limit"
             logger.info("Queue enqueue skipped: job=%s project=%r mr=%s reason=%s", update_id, project, iid, outcome)
             return outcome
+        if requested_task:
+            db.execute("INSERT INTO gitlab_results (update_id, snapshot) VALUES (?, ?)",
+                       (update_id, json.dumps({"requested_task": requested_task})))
         waiting = db.execute("""SELECT 1 FROM review_jobs WHERE update_id != ?
             AND (running=1 OR status IN ('pending','tracker_pending','git_pending','publish_pending'))
             LIMIT 1""", (update_id,)).fetchone()
@@ -424,7 +427,8 @@ class StaleReview(RuntimeError):
 
 
 def require_current(project, snapshot):
-    source_check = {"task_source": lambda mr: saved_task_source(project, mr)} if "task_source" in snapshot else {}
+    source_check = ({"task_source": lambda mr: saved_task_source(project, mr)}
+                    if "task_source" in snapshot and not snapshot.get("requested_task") else {})
     if not project.gitlab.is_current(project.path, snapshot, **source_check):
         raise StaleReview(translate("review.stale"))
 
@@ -560,6 +564,8 @@ def publish(db, job_id, project, snapshot):
 def task_source(project, snapshot):
     if project.tracker is None:
         return None
+    if requested_task := snapshot.get("requested_task"):
+        return [requested_task]
     return find_task_keys(snapshot.get("title") or "", snapshot.get("description") or "",
                           snapshot.get("source_branch") or "",
                           project.tracker_host, project.task_pattern)
@@ -672,7 +678,8 @@ def refresh_context_request(db, project, legacy, job_id, chat, user, snapshot):
         return False
     old_id, old_chat, old_user, raw = previous
     old = json.loads(raw)
-    same_source = saved_task_source(project, old) == snapshot["task_source"]
+    same_source = (not snapshot.get("requested_task") and not old.get("requested_task")
+                   and saved_task_source(project, old) == snapshot["task_source"])
     with db:
         if same_source and old["diff_refs"] == snapshot["diff_refs"] and (old_chat, old_user) == (chat, user):
             updated = db.execute("""UPDATE review_jobs SET notice=1
@@ -969,9 +976,12 @@ def run_job(db, job, projects, token, admins, chats, dialogue=None, *, first_sta
     begin = time.monotonic()
     try:
         if status == "pending":
+            requested_task = (snapshot or {}).get("requested_task")
             with review_timing(job_id, "gitlab_snapshot"):
                 snapshot = project.gitlab.snapshot(project.path, iid)
             logger.info("GitLab snapshot loaded: job=%s project=%r mr=%s", job_id, key, iid)
+            if requested_task:
+                snapshot["requested_task"] = requested_task
             next_status = task_status(project, snapshot)
             legacy = project.path if resolve_project(projects, project.path) is project else None
             if "task_source" in snapshot and refresh_context_request(db, project, legacy, job_id, chat, user, snapshot):
@@ -987,9 +997,8 @@ def run_job(db, job, projects, token, admins, chats, dialogue=None, *, first_sta
                 next_status = task_status(project, snapshot)
                 save(db, job_id, next_status, snapshot, notice=next_status == "awaiting_context")
                 return
-            if snapshot.get("confirmed_without_task") and not project.gitlab.is_current(
-                    project.path, snapshot, task_source=lambda mr: saved_task_source(project, mr)):
-                raise StaleReview(translate("review.stale"))
+            if snapshot.get("confirmed_without_task"):
+                require_current(project, snapshot)
             with ExitStack() as resources:
                 with review_timing(job_id, "git_checkout"):
                     checkout = resources.enter_context(project.repositories.checkout(
@@ -1131,7 +1140,7 @@ TOTAL_QUEUE_LIMIT = translate("queue.total_limit")
 
 
 def start_dialogue_review(db, update_id, chat, user, target, projects, admins, chats, limits,
-                          *, rerun=False, status_only=False):
+                          *, rerun=False, status_only=False, requested_task=None):
     number = re.fullmatch(r"!?([1-9][0-9]*)", target)
     if number:
         allowed = [p for p in projects.values() if permits(p, user, chat, admins, chats)]
@@ -1176,7 +1185,10 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, admins, c
             AND j.status IN ('awaiting_publish','publish_failed','published','analysis_only','review_control')
             ORDER BY j.update_id DESC LIMIT 1""", (project.key, legacy, iid)).fetchall():
             snapshot = json.loads(raw)
-            source_check = {"task_source": lambda mr: saved_task_source(project, mr)} if "title" in snapshot else {}
+            if snapshot.get("requested_task") and not status_only:
+                break
+            source_check = ({"task_source": lambda mr: saved_task_source(project, mr)}
+                            if "title" in snapshot and not snapshot.get("requested_task") else {})
             if not project.gitlab.is_current(project.path, snapshot, **source_check):
                 break
             buttons = review_buttons(project, job, status) if old_chat == chat else []
@@ -1186,7 +1198,7 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, admins, c
     if status_only:
         return voiced(translate("queue.no_result", iid=iid), category="review_status"), []
     queued = enqueue(db, update_id, chat, user, project.key, iid, legacy_project=legacy,
-                     user_limit=limits["user_jobs"], total_limit=limits["total_jobs"])
+                     user_limit=limits["user_jobs"], total_limit=limits["total_jobs"], requested_task=requested_task)
     if queued == "ready":
         return "", []
     if queued == "waiting":
@@ -1367,6 +1379,32 @@ def handle_message(db, token, message, update_id, username, projects, admins, ch
                 return
             if links:
                 link = links[0]
+    request = re.sub(rf"(?<!\S)@{re.escape(username)}(?!\S)", "", review_request(text, username), flags=re.I)
+    parts = request.split()
+    links = mr_links(request)
+    if len(parts) >= 2 and links and all(part.startswith("https://") for part in parts):
+        host = extract_host(links[0])
+        path, _ = parse_mr(links[0], host)
+        project = projects.get(f"{host}/{path}")
+        if permits(project, user_id, chat_id, admins, chats):
+            keys = tracker_link_keys(text, project.tracker_host or "tracker.yandex.ru", project.task_pattern)
+            if keys or len(links) == 1:
+                if len(links) != 1:
+                    answer, buttons = voiced(translate("dialogue.one_link"), category="missing"), []
+                elif len(keys) != 1 or len(parts) != 2:
+                    answer, buttons = voiced(translate("context.request_one_task"), category="missing"), []
+                else:
+                    limits = dialogue.limits if dialogue else {"user_jobs": 2147483647, "total_jobs": 2147483647}
+                    answer, buttons = start_dialogue_review(
+                        db, update_id, chat_id, user_id, links[0], projects, admins, chats, limits,
+                        rerun=True, requested_task=keys[0],
+                    )
+                if answer:
+                    reply_options = {"reply_parameters": {"message_id": message["message_id"]}}
+                    if buttons:
+                        reply_options["reply_markup"] = {"inline_keyboard": buttons}
+                    notify(token, chat_id, answer, **reply_options)
+                return
     if dialogue:
         handle_dialogue(db, token, chat_id, user_id, message, update_id, text, dialogue, projects, admins, chats, username)
         return
@@ -1441,7 +1479,7 @@ def handle_callback(db, token, query, projects, admins, chats, dialogue=None, *,
                         limits = ({"user_limit": dialogue.limits["user_jobs"], "total_limit": dialogue.limits["total_jobs"]}
                                   if dialogue else {})
                         queued = enqueue(db, update_id, chat, user, project.key, iid, legacy_project=legacy,
-                                         retry_of=int(job_id), **limits)
+                                         retry_of=int(job_id), requested_task=snapshot.get("requested_task"), **limits)
                         answer = translate(f"callback.retry_review_{queued}")
                         if queued in {"ready", "waiting"}:
                             category = "enqueued"

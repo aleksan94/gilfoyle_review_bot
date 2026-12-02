@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 
 from agent_review import AgentReviewer, ReviewExportError, reconcile_findings, screening_reason, validate_review
 from bot import (
-    VOICE, StaleReview, context_prompt, enqueue, handle_callback, load_context, make_reviewer, open_queue, permits, publish,
+    VOICE, StaleReview, context_prompt, enqueue, handle_callback, handle_message, load_context, make_reviewer, open_queue, permits, publish,
     review_buttons, review_markdown, review_provenance, review_summary, run_job, save, task_status, work_once,
 )
 from gitlab import GitLab, find_task_keys
@@ -517,6 +517,36 @@ class FlowTests(unittest.TestCase):
                 self.assertFalse(cycle("publication"))
                 self.assertFalse(cycle("publication"))
                 self.assertEqual(notify.call_count, 2)
+
+    @patch("bot.notify")
+    def test_review_request_task_overrides_mr_metadata(self, notify):
+        db = self.enterContext(closing(open_queue(":memory:")))
+        key = "gitlab.example/group/project"
+        gitlab = Mock()
+        gitlab.snapshot.return_value = dict(
+            snapshot(), title="CRM-1255", source_branch="feature/CRM-1257",
+            description="https://tracker.example/CRM-1256",
+        )
+        project = SimpleNamespace(key=key, path="group/project", chats=None, gitlab=gitlab, reviewer=None,
+                                  tracker=Mock(), tracker_host="tracker.example", task_pattern=r"CRM-\d+")
+        project.tracker.context.return_value = {"description": "Explicit task"}
+        message = {"chat": {"id": -10, "type": "supergroup"}, "from": {"id": 17}, "message_id": 1,
+                   "text": f"/review@bot https://{key}/-/merge_requests/7 https://tracker.example/CRM-1257"}
+        projects = {key: project}
+        dialogue = Mock(limits={"user_jobs": 2, "total_jobs": 5})
+
+        handle_message(db, "token", message, 1, "bot", projects, set(), {-10}, dialogue)
+        dialogue.decide.assert_not_called()
+        work_once(db, projects, "token", set(), {-10}, worker_name="review")
+        work_once(db, projects, "token", set(), {-10}, worker_name="review")
+
+        status, raw = db.execute("SELECT status, snapshot FROM review_jobs JOIN gitlab_results "
+                                 "USING(update_id)").fetchone()
+        self.assertEqual(status, "git_pending")
+        saved = json.loads(raw)
+        self.assertEqual(saved["task_source"], ["CRM-1257"])
+        self.assertEqual(saved["task_url"], "https://tracker.example/CRM-1257")
+        project.tracker.context.assert_called_once_with("CRM-1257", describe_image=None)
 
     def test_tracker_priority_and_project_permissions(self):
         self.assertEqual(find_task_keys("CRM-3", "[задача](https://tracker.example/CRM-1)",
