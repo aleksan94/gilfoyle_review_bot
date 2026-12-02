@@ -548,6 +548,58 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(saved["task_url"], "https://tracker.example/CRM-1257")
         project.tracker.context.assert_called_once_with("CRM-1257", describe_image=None)
 
+    @patch("bot.telegram")
+    @patch("bot.notify")
+    def test_multiple_tasks_use_explicit_links_and_continue_with_available_context(self, notify, telegram):
+        db = self.enterContext(closing(open_queue(":memory:")))
+        key = "gitlab.example/group/project"
+        gitlab = Mock()
+        description = "https://tracker.example/CRM-10 https://tracker.example/CRM-11"
+        gitlab.snapshot.side_effect = lambda *args: dict(snapshot(), description=description)
+        project = SimpleNamespace(key=key, path="group/project", chats=None, gitlab=gitlab, reviewer=None,
+                                  tracker=Mock(), tracker_host="tracker.example", task_pattern=r"CRM-\d+")
+        data = {"description": description}
+        self.assertEqual(task_status(project, data), "tracker_pending")
+        self.assertEqual(data["task_source"], ["CRM-10", "CRM-11"])
+
+        task = {"key": "CRM-12", "summary": "Проверка", "description": "Сохранить данные."}
+        project.tracker.context.side_effect = [task, TrackerIssueNotFound()]
+        message = {"chat": {"id": -10, "type": "supergroup"}, "from": {"id": 17}, "message_id": 1,
+                   "text": f"/review@bot https://{key}/-/merge_requests/7 https://tracker.example/CRM-12 "
+                           "https://tracker.example/CRM-13 https://tracker.example/CRM-12"}
+        projects = {key: project}
+
+        handle_message(db, "token", message, 1, "bot", projects, set(), {-10})
+        work_once(db, projects, "token", set(), {-10}, worker_name="review")
+        work_once(db, projects, "token", set(), {-10}, worker_name="review")
+        status, raw = db.execute("SELECT status, snapshot FROM review_jobs JOIN gitlab_results "
+                                 "USING(update_id)").fetchone()
+        self.assertEqual(status, "awaiting_context")
+        self.assertEqual([call.args[0] for call in project.tracker.context.call_args_list], ["CRM-12", "CRM-13"])
+        self.assertIn("не нашёл задачу CRM-13", context_prompt(json.loads(raw)))
+
+        query = {"id": "test", "data": "code:1", "from": {"id": 17},
+                 "message": {"chat": {"id": -10}, "message_id": 1}}
+        handle_callback(db, "token", query, projects, set(), {-10})
+        status, raw = db.execute("SELECT status, snapshot FROM review_jobs JOIN gitlab_results "
+                                 "USING(update_id)").fetchone()
+        self.assertEqual(status, "git_pending")
+        saved = json.loads(raw)
+        self.assertTrue(saved["confirmed_partial_context"])
+        self.assertEqual(saved["task_context"]["tasks"], [task])
+        rows = [
+            {"criterion": "CRM-12: Сохранить данные.", "status": "met", "evidence": "save()"},
+            {"criterion": "CRM-13: Сохранить данные.", "status": "met", "evidence": "save()"},
+        ]
+        metadata = {"total_chunks": 1, "failed_chunks": 0, "input_files": ["new.py"],
+                    "requirement_batches": [rows]}
+        saved["review"] = validate_review(agent_response(), metadata, saved)
+        report = review_markdown(saved, "analysis_only", (0, 0), "https://example.org/mr/7", 7,
+                                 "tracker.example")
+        self.assertIn("CRM-12 · Сохранить данные. | ✅ Выполнено", report)
+        self.assertIn("CRM-13 | ❓ Требует проверки", report)
+        self.assertEqual(len(saved["review"]["requirements"]), 1)
+
     def test_tracker_priority_and_project_permissions(self):
         self.assertEqual(find_task_keys("CRM-3", "[задача](https://tracker.example/CRM-1)",
                                         "feature/CRM-2", "tracker.example"), ["CRM-1"])

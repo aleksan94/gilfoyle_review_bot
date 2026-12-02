@@ -565,7 +565,7 @@ def task_source(project, snapshot):
     if project.tracker is None:
         return None
     if requested_task := snapshot.get("requested_task"):
-        return [requested_task]
+        return [requested_task] if isinstance(requested_task, str) else requested_task
     return find_task_keys(snapshot.get("title") or "", snapshot.get("description") or "",
                           snapshot.get("source_branch") or "",
                           project.tracker_host, project.task_pattern)
@@ -583,7 +583,10 @@ def task_status(project, snapshot):
     if keys is None:
         snapshot["context_reason"] = "unconfigured"
         return "awaiting_context"
-    if len(keys) != 1:
+    explicit = snapshot.get("requested_task") or tracker_link_keys(
+        snapshot.get("description") or "", project.tracker_host, project.task_pattern,
+    )
+    if not keys or (len(keys) > 1 and not explicit):
         snapshot["context_reason"] = "ambiguous" if keys else "missing"
         snapshot["task_choices"] = keys
         return "awaiting_context"
@@ -616,19 +619,44 @@ def load_context(project, snapshot, job_id=None):
             with review_timing(job_id, "tracker_image_model", image_bytes=len(data),
                                source_bytes=len(source_text.encode("utf-8")), timeout=round(timeout, 1)):
                 return project.reviewer.describe_image(data, mime, source_text, timeout=timeout)
-    key = snapshot["task_key"]
+    keys = snapshot.get("task_source") or [snapshot["task_key"]]
+    tasks, unavailable = [], {}
+    for key in keys:
+        task, reason, error = load_tracker_task(project, key, describe_image, job_id)
+        if task is None:
+            unavailable[key] = translate(f"context.{reason}", key=key, error=error)
+            snapshot.update(context_reason=reason, context_error=error, task_key=key)
+        else:
+            tasks.append(task)
+    if len(keys) == 1:
+        if tasks:
+            snapshot["task_context"] = tasks[0]
+            snapshot["task_url"] = f"https://{project.tracker_host}/{quote(keys[0], safe='')}"
+    else:
+        if tasks:
+            snapshot["task_context"] = {
+                "tasks": tasks,
+                "attachments_unavailable": [
+                    {**item, "task_key": task["key"]}
+                    for task in tasks for item in task.get("attachments_unavailable", [])
+                ],
+            }
+        if unavailable:
+            snapshot["unavailable_tasks"] = unavailable
+    return "awaiting_context" if unavailable else "git_pending"
+
+
+def load_tracker_task(project, key, describe_image, job_id):
     for attempt in range(2):
         try:
             logger.info("Tracker context started: task=%r attempt=%d", key, attempt + 1)
-            with review_timing(job_id, "tracker_context", attempt=attempt + 1):
-                snapshot["task_context"] = project.tracker.context(key, describe_image=describe_image)
-            snapshot["task_url"] = f"https://{project.tracker_host}/{quote(key, safe='')}"
+            with review_timing(job_id, "tracker_context", task=key, attempt=attempt + 1):
+                task = project.tracker.context(key, describe_image=describe_image)
             logger.info("Tracker context loaded: task=%r", key)
-            return "git_pending"
+            return task, None, None
         except TrackerIssueNotFound:
             logger.warning("Tracker task not found: task=%r", key)
-            snapshot["context_reason"] = "not_found"
-            break
+            return None, "not_found", ""
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             transient = (exc.code in {408, 429, 500, 502, 503, 504} if isinstance(exc, HTTPError)
                          else isinstance(exc, (URLError, TimeoutError, ConnectionError)))
@@ -638,16 +666,17 @@ def load_context(project, snapshot, job_id=None):
             if transient and attempt == 0:
                 time.sleep(2)
                 continue
-            snapshot["context_reason"] = "load_failed"
-            snapshot["context_error"] = (
+            error = (
                 translate("context.access_denied")
                 if isinstance(exc, HTTPError) and exc.code in {401, 403} else error_message(exc)
             )
-            break
-    return "awaiting_context"
+            return None, "load_failed", error
 
 
 def context_prompt(snapshot):
+    if unavailable := snapshot.get("unavailable_tasks"):
+        key = "context.partial" if snapshot.get("task_context") else "context.all_unavailable"
+        return translate(key, errors="\n".join(unavailable.values()))
     reason = snapshot.get("context_reason")
     key = snapshot.get("task_key")
     if reason == "unconfigured":
@@ -690,21 +719,29 @@ def refresh_context_request(db, project, legacy, job_id, chat, user, snapshot):
             return False
         db.execute("""UPDATE review_jobs SET status='cancelled', notice=0
             WHERE update_id=? AND status IN (?, ?, ?)""", (old_id, *CONTEXT_WAIT))
-        if same_source and old.get("context_reason") in {"not_found", "load_failed"}:
+        if same_source and len(snapshot["task_source"] or []) == 1 and old.get("context_reason") in {"not_found", "load_failed"}:
             for name in ("context_reason", "context_error"):
                 if name in old:
                     snapshot[name] = old[name]
     return False
 
 
-def review_provenance(snapshot, tracker_host="tracker.yandex.ru"):
+def review_provenance(snapshot, tracker_host="tracker.yandex.ru", *, compact=False):
     head = snapshot.get("diff_refs", {}).get("head_sha")
     text = translate("report.head_sha", head=head) if head else ""
-    if task := snapshot.get("task_context"):
-        key = task["key"]
-        url = snapshot.get("task_url") or f"https://{tracker_host}/{quote(key, safe='')}"
-        return translate("report.task", text=text, key=key, summary=task['summary'], url=url)
-    return translate("report.requirements_unchecked", text=text)
+    task = snapshot.get("task_context")
+    if compact and task and task.get("tasks"):
+        text += translate("report.tasks_used", keys=", ".join(item["key"] for item in task["tasks"]))
+    elif task:
+        for item in task.get("tasks", [task]):
+            key = item["key"]
+            url = snapshot.get("task_url") or f"https://{tracker_host}/{quote(key, safe='')}"
+            text = translate("report.task", text=text, key=key, summary=item["summary"], url=url)
+    else:
+        text = translate("report.requirements_unchecked", text=text)
+    if unavailable := snapshot.get("unavailable_tasks"):
+        text += translate("report.tasks_unavailable", keys=", ".join(unavailable))
+    return text
 
 
 def chartime(started):
@@ -809,7 +846,7 @@ def review_markdown(snapshot, status, counts, link, iid, tracker_host):
     lines = [translate("report.title", iid=iid), "", translate("report.open_mr", link=link), ""]
     result = snapshot["review"]
     if isinstance(result, str):
-        return "\n".join([*lines, result, ""])
+        return "\n".join([*lines, review_provenance(snapshot, tracker_host), "", result, ""])
     lines.extend([review_summary(snapshot, status, *counts) + review_provenance(snapshot, tracker_host), ""])
     if route := result.get("route"):
         lines.extend([translate("report.routing", reason=translate(f"routing.{route['reason']}")), ""])
@@ -834,12 +871,24 @@ def review_markdown(snapshot, status, counts, link, iid, tracker_host):
     def table_cell(value):
         return re.sub(r"([\\|`*_\[\]])", r"\\\1", escape(" ".join(value.split())))
 
-    if requirements := result.get("requirements"):
+    requirements = list(result.get("requirements") or [])
+    tasks = (snapshot.get("task_context") or {}).get("tasks", [])
+    covered = {key for row in requirements for key in row.get("task_keys", [])}
+    for task in tasks:
+        if task["key"] not in covered:
+            requirements.append({"criterion": task["summary"], "status": "unverified",
+                                 "task_keys": [task["key"]], "evidence": translate("report.task_no_evidence")})
+    for key, error in snapshot.get("unavailable_tasks", {}).items():
+        requirements.append({"criterion": key, "status": "unverified", "evidence": error})
+    if requirements:
         statuses = messages("requirement")
         lines.extend([translate("report.requirements_title"), "",
                       translate("report.requirements_columns"), "| --- | --- | --- |"])
         for row in requirements:
             criterion = table_cell(row["criterion"])
+            if keys := row.get("task_keys"):
+                prefix = f"{keys[0]}: "
+                criterion = table_cell(f"{keys[0]} · {row['criterion'].removeprefix(prefix)}")
             evidence = table_cell(row["evidence"])
             lines.append(f"| {criterion} | {statuses[row['status']]} | {evidence} |")
         lines.append("")
@@ -883,7 +932,9 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
     style_context = None
     if status in CONTEXT_WAIT:
         text = context_prompt(snapshot)
-        buttons = [[{"text": translate("button.code_only"), "callback_data": f"code:{job_id}"},
+        partial = snapshot.get("unavailable_tasks") and snapshot.get("task_context")
+        button = "button.partial_context" if partial else "button.code_only"
+        buttons = [[{"text": translate(button), "callback_data": f"code:{job_id}"},
                     {"text": translate("button.cancel_review"), "callback_data": f"context_cancel:{job_id}"}]]
     elif status in {"awaiting_publish", "publish_failed", "publish_stale", "published", "analysis_only"}:
         text = review_summary(snapshot, status, *publication_counts(db, job_id))
@@ -896,7 +947,7 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
                 "title": " ".join(finding["title"].split())[:300],
                 "severity": finding["severity"],
             }
-        text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru")
+        text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru", compact=True)
         if error:
             text += f" {error}"
         if snapshot["review"].get("requirements_review", {}).get("failed"):
@@ -904,7 +955,7 @@ def send_notice(db, token, job_id, chat, project, iid, status, snapshot, error, 
         buttons = review_buttons(project, job_id, status)
     elif status == "review_control":
         text = translate("result.control_complete")
-        text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru")
+        text += review_provenance(snapshot, project.tracker_host if project else "tracker.yandex.ru", compact=True)
         buttons = review_buttons(project, job_id, status)
     elif status == "gitlab_loaded":
         text = translate("result.no_reviewer")
@@ -997,7 +1048,7 @@ def run_job(db, job, projects, token, admins, chats, dialogue=None, *, first_sta
                 next_status = task_status(project, snapshot)
                 save(db, job_id, next_status, snapshot, notice=next_status == "awaiting_context")
                 return
-            if snapshot.get("confirmed_without_task"):
+            if snapshot.get("confirmed_without_task") or snapshot.get("confirmed_partial_context"):
                 require_current(project, snapshot)
             with ExitStack() as resources:
                 with review_timing(job_id, "git_checkout"):
@@ -1194,7 +1245,7 @@ def start_dialogue_review(db, update_id, chat, user, target, projects, admins, c
             buttons = review_buttons(project, job, status) if old_chat == chat else []
             text = (translate("queue.control_saved", iid=iid) if status == "review_control"
                     else f"MR !{iid} · {review_summary(snapshot, status, *publication_counts(db, job))}")
-            return voiced(text + review_provenance(snapshot, project.tracker_host), category="saved_review"), buttons
+            return voiced(text + review_provenance(snapshot, project.tracker_host, compact=True), category="saved_review"), buttons
     if status_only:
         return voiced(translate("queue.no_result", iid=iid), category="review_status"), []
     queued = enqueue(db, update_id, chat, user, project.key, iid, legacy_project=legacy,
@@ -1386,24 +1437,27 @@ def handle_message(db, token, message, update_id, username, projects, admins, ch
             if links:
                 link = links[0]
     request = re.sub(rf"(?<!\S)@{re.escape(username)}(?!\S)", "", review_request(text, username), flags=re.I)
-    parts = request.split()
+    parts = [part.rstrip(".,;:!?)]}") for part in request.split()]
     links = mr_links(request)
     if len(parts) >= 2 and links and all(part.startswith("https://") for part in parts):
         host = extract_host(links[0])
         path, _ = parse_mr(links[0], host)
         project = projects.get(f"{host}/{path}")
         if permits(project, user_id, chat_id, admins, chats):
-            keys = tracker_link_keys(text, project.tracker_host or "tracker.yandex.ru", project.task_pattern)
+            tracker_host = project.tracker_host or "tracker.yandex.ru"
+            task_parts = [tracker_link_keys(part, tracker_host, project.task_pattern)
+                          for part in parts if part != links[0]]
+            keys = list(dict.fromkeys(key for matches in task_parts for key in matches))
             if keys or len(links) == 1:
                 if len(links) != 1:
                     answer, buttons = voiced(translate("dialogue.one_link"), category="missing"), []
-                elif len(keys) != 1 or len(parts) != 2:
-                    answer, buttons = voiced(translate("context.request_one_task"), category="missing"), []
+                elif not keys or not all(task_parts) or parts.count(links[0]) != 1:
+                    answer, buttons = voiced(translate("context.request_task_links"), category="missing"), []
                 else:
                     limits = dialogue.limits if dialogue else {"user_jobs": 2147483647, "total_jobs": 2147483647}
                     answer, buttons = start_dialogue_review(
                         db, update_id, chat_id, user_id, links[0], projects, admins, chats, limits,
-                        rerun=True, requested_task=keys[0],
+                        rerun=True, requested_task=keys,
                     )
                 if answer:
                     reply_options = {"reply_parameters": {"message_id": message["message_id"]}}
@@ -1501,7 +1555,10 @@ def handle_callback(db, token, query, projects, admins, chats, dialogue=None, *,
                                 next_status = "cancelled"
                             elif action == "code":
                                 next_status = "git_pending"
-                                snapshot["confirmed_without_task"] = True
+                                if snapshot.get("unavailable_tasks") and snapshot.get("task_context"):
+                                    snapshot["confirmed_partial_context"] = True
+                                else:
+                                    snapshot["confirmed_without_task"] = True
                                 snapshot.pop("tracker_error", None)
                         elif (action == "publish" and (user == owner or user in admins)
                               and status in {"awaiting_publish", "publish_failed"}
@@ -1511,6 +1568,10 @@ def handle_callback(db, token, query, projects, admins, chats, dialogue=None, *,
                             if status == "cancelled":
                                 answer = translate("callback.already_cancelled")
                                 category = "queue_cancelled"
+                                clear_context_buttons = (chat, project, iid)
+                            elif snapshot.get("confirmed_partial_context"):
+                                answer = translate("callback.partial_context_enqueued")
+                                category = "code_only"
                                 clear_context_buttons = (chat, project, iid)
                             elif status == "git_pending" and snapshot.get("confirmed_without_task"):
                                 answer = (translate("callback.code_running") if running
@@ -1535,7 +1596,9 @@ def handle_callback(db, token, query, projects, admins, chats, dialogue=None, *,
                                     category = "queue_cancelled"
                                     clear_context_buttons = (chat, project, iid)
                                 elif action == "code":
-                                    answer = translate("callback.code_enqueued")
+                                    answer = translate("callback.partial_context_enqueued"
+                                                       if snapshot.get("confirmed_partial_context")
+                                                       else "callback.code_enqueued")
                                     category = "code_only"
                                     clear_context_buttons = (chat, project, iid)
                                 else:

@@ -62,9 +62,13 @@ class ReviewExportError(ReviewError):
 def assess_requirements(task, batches, incomplete):
     if not task:
         return []
-    sources = [task.get("description"), *(item["text"] for item in task.get("comments", [])),
-               *(item.get("text") for item in task.get("images", []))]
-    sources = [" ".join(source.split()) for source in sources if isinstance(source, str)]
+    sources = {}
+    tasks = task.get("tasks")
+    for item in tasks or [task]:
+        texts = [item.get("description"), *(comment["text"] for comment in item.get("comments", [])),
+                 *(image.get("text") for image in item.get("images", []))]
+        sources[item.get("key")] = [" ".join(source.split()) for source in texts if isinstance(source, str)]
+    task_keys = {}
     grouped = {}
     code_needed = {}
     for batch in batches:
@@ -77,8 +81,17 @@ def assess_requirements(task, batches, incomplete):
             if not all(isinstance(value, str) and value.strip() for value in (criterion, status, evidence)):
                 continue
             criterion = " ".join(criterion.split())
-            if status not in ("met", "partial", "unmet", "unverified") or not any(
-                criterion in source for source in sources
+            if tasks:
+                key, separator, quote = criterion.partition(": ")
+                if not separator or key not in sources:
+                    continue
+                texts = sources[key]
+                task_keys[criterion] = [key]
+            else:
+                quote = criterion
+                texts = next(iter(sources.values()))
+            if status not in ("met", "partial", "unmet", "unverified") or not quote or not any(
+                quote in text for text in texts
             ):
                 continue
             judgments = grouped.setdefault(criterion, {})
@@ -98,6 +111,8 @@ def assess_requirements(task, batches, incomplete):
                 status = "unverified"
                 evidence = translate("evidence.partial") + evidence
         row = {"criterion": criterion, "status": status, "evidence": evidence}
+        if tasks:
+            row["task_keys"] = task_keys[criterion]
         if criterion in code_needed:
             row["needs_code"] = code_needed[criterion] or len(verified) > 1
         assessments.append(row)
@@ -519,7 +534,7 @@ class AgentReviewer:
                 })
             if task := snapshot.get("task_context"):
                 artifact = directory / "tracker.json"
-                content = json.dumps({
+                content = json.dumps(task if "tasks" in task else {
                     "key": task["key"], "title": task["summary"], "description": task["description"],
                     "comments": [{"id": str(comment.get("id", "")), "text": comment["text"]}
                                  for comment in task["comments"]],
